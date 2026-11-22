@@ -3135,6 +3135,13 @@ async function renderAdminSettings() {
     }));
     return;
   }
+  // цифры Метрики — отдельным запросом: их сбой не должен оставлять вкладку
+  // без доступа к медиакиту (карточка сверки просто останется пустой)
+  let metrika = null;
+  try {
+    const mres = await adminApi('/api/admin/metrika-check');
+    if (mres.ok) metrika = await mres.json();
+  } catch { /* без сверки настройки работают */ }
 
   const status = data.source === 'db'
     ? `задан здесь · логин: ${data.login}`
@@ -3169,7 +3176,109 @@ async function renderAdminSettings() {
       }),
     ]),
   ]);
-  listEl.replaceChildren(card);
+  listEl.replaceChildren(card, metrikaCard(metrika));
+}
+
+/* ---------- настройки: сверка аудитории с Яндекс.Метрикой ---------- */
+
+/* Независимая цифра аудитории: наш маячок живёт в том же домене и не
+   вырезается блокировщиками, а счётчик Метрики грузится с mc.yandex.ru —
+   за неделю 16–22.11.2026 у нас вышло 496 живых посетителей, у Метрики 145.
+   Чтобы в медиаките не висела одна непроверяемая цифра, владелец вносит сюда,
+   что показал отчёт Метрики «Обзор» за те же периоды; /mediakit печатает обе
+   цифры рядом и объясняет разницу методик (Метрика считает уникальных за весь
+   период, наш счётчик — сумму суточных). */
+const METRIKA_PERIODS_UI = [
+  { days: 1, label: '24 часа' },
+  { days: 7, label: '7 дней' },
+  { days: 30, label: '30 дней' },
+];
+
+function metrikaCard(metrika) {
+  const saved = (metrika && metrika.periods) || {};
+  const at = metrika && metrika.at ? String(metrika.at) : '';
+  const field = (days, kind) => {
+    const row = saved[days] || saved[String(days)] || {};
+    const v = row[kind];
+    return el('input', {
+      type: 'text', inputmode: 'numeric', autocomplete: 'off',
+      id: `metrika-${kind}-${days}`,
+      'aria-label': `${days === 1 ? '24 часа' : `${days} дней`}: ${kind === 'visitors' ? 'посетители' : 'просмотры'}`,
+      value: v === null || v === undefined ? '' : String(v),
+      placeholder: '—',
+      style: 'width:9ch;text-align:right',
+    });
+  };
+  const rows = METRIKA_PERIODS_UI.map((p) => el('tr', {}, [
+    el('th', { scope: 'row', text: p.label }),
+    el('td', {}, [field(p.days, 'visitors')]),
+    el('td', {}, [field(p.days, 'views')]),
+  ]));
+  return el('section', { class: 'admin-card' }, [
+    el('h3', { text: 'Сверка с Яндекс.Метрикой' }),
+    el('p', { class: 'empty-note' }, [
+      el('b', { text: 'Сейчас: ' }),
+      at
+        ? `цифры внесены ${at.slice(0, 10)} в ${at.slice(11, 16)} UTC — медиакит печатает обе цифры.`
+        : 'не внесено — медиакит показывает только наш счётчик.',
+    ]),
+    el('p', { class: 'empty-note', text: 'Перепишите сюда, что показал отчёт Метрики «Обзор» (посетители и просмотры) за те же периоды, что открыты в /mediakit. Вручную: доступ к API Метрики — это отдельный OAuth-токен, а цифры нужны несколько раз в месяц.' }),
+    el('table', { class: 'stats-table' }, [
+      el('thead', {}, [el('tr', {}, [
+        el('th', { text: 'период' }), el('th', { text: 'посетители' }), el('th', { text: 'просмотры' }),
+      ])]),
+      el('tbody', {}, rows),
+    ]),
+    el('p', { class: 'empty-note', text: 'Пустое поле — «не вносил»: медиакит напечатает прочерк. Период в Метрике выбирается руками, поэтому дата внесения запоминается и показывается рядом со сравнением.' }),
+    el('div', { style: 'display:flex;gap:8px;margin-top:10px' }, [
+      el('button', { class: 'btn btn-ink btn-sm', type: 'button', text: 'сохранить цифры', onclick: () => adminSaveMetrika(false) }),
+      el('button', { class: 'btn btn-line btn-sm', type: 'button', text: 'очистить цифры', onclick: () => adminSaveMetrika(true) }),
+      el('a', { class: 'btn btn-line btn-sm', href: 'https://metrika.yandex.ru/', target: '_blank', rel: 'noopener', text: 'открыть Метрику' }),
+    ]),
+  ]);
+}
+
+async function adminSaveMetrika(reset) {
+  const read = (days, kind) => {
+    const node = document.querySelector(`#metrika-${kind}-${days}`);
+    return node ? String(node.value || '').trim() : '';
+  };
+  let body;
+  if (reset) {
+    body = { reset: true };
+  } else {
+    const periods = {};
+    for (const p of METRIKA_PERIODS_UI) {
+      const visitors = read(p.days, 'visitors');
+      const views = read(p.days, 'views');
+      for (const [what, v] of [['посетители', visitors], ['просмотры', views]]) {
+        if (v !== '' && !/^\d{1,9}$/.test(v)) {
+          toast(`«${p.label}», ${what}: нужно целое число или пустое поле.`);
+          return;
+        }
+      }
+      periods[String(p.days)] = { visitors, views };
+    }
+    body = { periods };
+  }
+  try {
+    const res = await adminApi('/api/admin/metrika-check', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      toast(data.error || 'Не получилось сохранить.');
+      return;
+    }
+    toast(reset || !data.at
+      ? 'Цифры Метрики убраны — медиакит печатает только наш счётчик.'
+      : 'Сохранено — медиакит печатает обе цифры рядом.');
+    await renderAdminSettings();
+  } catch {
+    toast('Не получилось сохранить. Попробуйте ещё раз.');
+  }
 }
 
 async function adminSaveMediaCreds(reset) {

@@ -9,7 +9,8 @@ import { buildCarryHubPage, buildCarryPage, buildLlmsTxt, carryOgSpec, carryWord
 import { carryPaths, resolveCarryPage } from './carry-pages';
 import { checkMediaCredentials, gatherMediaStats, getCookie, isMediaAuthed, mediaCookieValue, renderLoginPage } from './mediakit';
 import {
-  confirmJsVisit, gatherVisitStats, isTrackablePage, metrikaFlag, OWN_COOKIE, pruneVisitStats, renderAudiencePage,
+  confirmJsVisit, decodeExternalCounts, encodeExternalCounts, externalFor, gatherVisitStats, isTrackablePage,
+  METRIKA_CHECK_KEY, metrikaFlag, OWN_COOKIE, parseExternalCounts, pruneVisitStats, renderAudiencePage,
   setOwnVisitor, renderDailyCsv, trackPageView, trackItemView,
 } from './visit-stats';
 import { getIp, rateLimit, sanitizeCity, sanitizeText, escapeHtml, hasContactHint, isRussianCity, mskTodayIso, normalizeContacts, countryInsteadOfCity, countryNotCityMessage } from './util';
@@ -808,8 +809,11 @@ app.get('/mediakit', async (c) => {
       viewsTotal: s.viewsTotal,
     })).catch(() => null);
     const audience = await gatherVisitStats(c.env, days);
+    // вторая цифра аудитории — из Яндекс.Метрики, вносит владелец в админке
+    const external = decodeExternalCounts(await getSetting(c.env, METRIKA_CHECK_KEY).catch(() => null));
     return c.html(renderAudiencePage({
       audience, board, ownExcluded: getCookie(c.req.raw, OWN_COOKIE) === '1',
+      external: externalFor(external, days),
     }));
   } catch (e) {
     console.error('mediakit failed', e);
@@ -901,6 +905,34 @@ app.post('/api/admin/mediakit-creds', async (c) => {
   await setSetting(c.env, 'mediakit_login', login);
   await setSetting(c.env, 'mediakit_hash', await mediaCookieValue(login, password));
   return c.json({ ok: true, source: 'db', login });
+});
+
+/* ---------- Медиакит: цифры Яндекс.Метрики для сверки ---------- */
+/* Независимый счётчик: владелец вносит цифры из её отчёта «Обзор» за те же
+   периоды (24 часа / 7 / 30 дней), и /mediakit печатает обе цифры рядом.
+   Храним JSON-строкой в settings — деплой и миграции не нужны. */
+
+app.get('/api/admin/metrika-check', async (c) => {
+  const all = decodeExternalCounts(await getSetting(c.env, METRIKA_CHECK_KEY).catch(() => null));
+  return c.json({ at: all.at, periods: all.periods });
+});
+
+app.post('/api/admin/metrika-check', async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  if ((body as { reset?: unknown }).reset === true) {
+    await deleteSetting(c.env, METRIKA_CHECK_KEY);
+    return c.json({ ok: true, at: null, periods: {} });
+  }
+  const parsed = parseExternalCounts(body);
+  if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+  // все поля пустые — это не «ноль посетителей», а «цифры не внесены»
+  if (parsed.empty) {
+    await deleteSetting(c.env, METRIKA_CHECK_KEY);
+    return c.json({ ok: true, at: null, periods: {} });
+  }
+  const at = new Date().toISOString();
+  await setSetting(c.env, METRIKA_CHECK_KEY, encodeExternalCounts(parsed.periods, at));
+  return c.json({ ok: true, at, periods: parsed.periods });
 });
 
 /* ---------- SEO-видимость: корпуса ИИ + позиции ---------- */

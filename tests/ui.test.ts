@@ -55,6 +55,9 @@ const server = {
   reports: [] as string[],
   pendingNoContact: false, // вторая заявка в очереди — без контакта
   mediaCreds: null as Loose | null, // сохранённые в админке логин/пароль медиакита
+  metrikaPeriods: null as Loose | null, // цифры Яндекс.Метрики, внесённые в админке
+  metrikaAt: null as string | null, // когда владелец снял цифры с её отчёта
+  metrikaSaves: [] as string[], // тела POST /api/admin/metrika-check
   pendingTotal: 0, // настоящее число очереди с сервера (COUNT), 0 — не подменять
   dupesPruned: 0, // сколько явных повторов отклонено до показа очереди
   replacedWith: null as { id: string; deleteId: string } | null,
@@ -255,6 +258,21 @@ function makeFetch(calls: string[]) {
         return server.mediaCreds
           ? { body: { login: server.mediaCreds.login, source: 'db' } }
           : { body: { login: null, source: 'env' } };
+      }
+      if (path === '/api/admin/metrika-check') {
+        if (method === 'POST') {
+          const b = JSON.parse(String(init.body ?? '{}')) as Loose;
+          server.metrikaSaves.push(String(init.body ?? ''));
+          if (b.reset === true) {
+            server.metrikaPeriods = null;
+            server.metrikaAt = null;
+            return { body: { ok: true, at: null, periods: {} } };
+          }
+          server.metrikaPeriods = b.periods ?? {};
+          server.metrikaAt = '2026-11-22T09:30:00.000Z';
+          return { body: { ok: true, at: server.metrikaAt, periods: server.metrikaPeriods } };
+        }
+        return { body: { at: server.metrikaAt, periods: server.metrikaPeriods ?? {} } };
       }
       if (path === '/api/admin/seo') {
         return {
@@ -987,6 +1005,54 @@ describe('админка', () => {
     expect(win.document.querySelector('#admin-list')?.textContent).toContain('логин: partner');
     server.mediaCreds = null;
     // возвращаем вкладку «на модерации» — следующие тесты ждут её
+    byId('admin-tab-pending').click();
+    await settle(150);
+  });
+
+  it('вкладка «настройки»: цифры Яндекс.Метрики для сверки с медиакитом', async () => {
+    server.metrikaPeriods = { 7: { visitors: 145, views: 263 } };
+    server.metrikaAt = '2026-11-22T09:30:00.000Z';
+    byId('admin-tab-settings').click();
+    await settle(80);
+    const body = () => win.document.querySelector('#admin-list')?.textContent ?? '';
+    expect(body()).toContain('Сверка с Яндекс.Метрикой');
+    expect(body()).toContain('цифры внесены 2026-11-22 в 09:30 UTC');
+    // внесённое стоит в полях своего периода, остальные пусты (прочерк в медиаките)
+    const val = (id: string) => (win.document.querySelector(`#${id}`) as HTMLInputElement | null)?.value ?? null;
+    expect(val('metrika-visitors-7')).toBe('145');
+    expect(val('metrika-views-7')).toBe('263');
+    expect(val('metrika-visitors-1')).toBe('');
+    expect(val('metrika-views-30')).toBe('');
+    const save = Array.from(win.document.querySelectorAll('#admin-list button'))
+      .find((b) => b.textContent === 'сохранить цифры') as HTMLElement;
+    // мусор на сервер не уходит — клиент говорит человеком
+    server.metrikaSaves.length = 0;
+    (win.document.querySelector('#metrika-visitors-1') as HTMLInputElement).value = 'двадцать один';
+    save.click();
+    await settle(80);
+    expect(server.metrikaSaves).toEqual([]);
+    expect(text('toast')).toContain('«24 часа», посетители');
+    // целое число — сохраняются все три периода разом
+    (win.document.querySelector('#metrika-visitors-1') as HTMLInputElement).value = '21';
+    save.click();
+    await settle(150);
+    expect(server.metrikaSaves).toHaveLength(1);
+    const sent = JSON.parse(server.metrikaSaves[0]!) as Loose;
+    expect(sent.periods['1']).toEqual({ visitors: '21', views: '' });
+    expect(sent.periods['7']).toEqual({ visitors: '145', views: '263' });
+    expect(sent.periods['30']).toEqual({ visitors: '', views: '' });
+    expect(text('toast')).toContain('Сохранено');
+    // очистка: цифры убираются, карточка говорит правду
+    const clear = Array.from(win.document.querySelectorAll('#admin-list button'))
+      .find((b) => b.textContent === 'очистить цифры') as HTMLElement;
+    clear.click();
+    await settle(150);
+    expect(server.metrikaPeriods).toBeNull();
+    expect(server.metrikaAt).toBeNull();
+    expect(text('toast')).toContain('убраны');
+    expect(body()).toContain('не внесено');
+    expect(val('metrika-visitors-7')).toBe('');
+    server.metrikaSaves.length = 0;
     byId('admin-tab-pending').click();
     await settle(150);
   });

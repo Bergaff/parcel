@@ -778,6 +778,114 @@ export async function gatherVisitStats(env: Env, days: number): Promise<Audience
 }
 
 /* ------------------------------------------------------------------ */
+/* Цифры независимого счётчика (Яндекс.Метрика)                        */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Вторую цифру аудитории берём у Яндекс.Метрики — независимого счётчика,
+ * который нельзя накрутить нашим же кодом. Повод: неделя 16–22.11.2026,
+ * медиакит 496 живых посетителей против 145 у Метрики, и без второй цифры
+ * рекламодателю нельзя показать ни ту, ни другую.
+ *
+ * Цифры вносит владелец вручную из отчёта Метрики «Обзор» (админка →
+ * «настройки»): доступ к API Метрики — это отдельный OAuth-токен, а числа
+ * нужны несколько раз в месяц. Храним одной JSON-строкой в `settings`
+ * (ключ METRIKA_CHECK_KEY), поэтому деплой и миграции не нужны.
+ */
+export const METRIKA_CHECK_KEY = 'metrika_check';
+
+/** Периоды медиакита, для которых вносятся цифры. */
+export const METRIKA_PERIODS = [1, 7, 30] as const;
+
+/** Что показал независимый счётчик за один период. */
+export interface ExternalCount { visitors: number | null; views: number | null }
+
+/** Все периоды и когда владелец снял цифры. */
+export interface ExternalCounts { at: string | null; periods: Record<number, ExternalCount> }
+
+/** Потолок: сто миллионов посетителей за сутки бывает только в опечатке. */
+const EXTERNAL_MAX = 100_000_000;
+
+/** Подпись периода в админке и в медиаките — как на кнопках выбора. */
+export function periodLabel(days: number): string {
+  return days === 1 ? '24 часа' : `${days} дней`;
+}
+
+export function emptyExternalCounts(): ExternalCounts {
+  const periods: Record<number, ExternalCount> = {};
+  for (const p of METRIKA_PERIODS) periods[p] = { visitors: null, views: null };
+  return { at: null, periods };
+}
+
+const obj = (v: unknown): Record<string, unknown> => (v && typeof v === 'object' ? v as Record<string, unknown> : {});
+
+/** Разбор тела POST: пустое поле — «не вносил», дробь/минус/мусор — ошибка. */
+export function parseExternalCounts(body: unknown):
+  { ok: true; periods: Record<number, ExternalCount>; empty: boolean } | { ok: false; error: string } {
+  const raw = obj(obj(body)['periods']);
+  const periods: Record<number, ExternalCount> = {};
+  let filled = false;
+  for (const p of METRIKA_PERIODS) {
+    const row = obj(raw[String(p)]);
+    const num = (k: string): number | null | 'bad' => {
+      const v = row[k];
+      if (v === null || v === undefined || v === '') return null;
+      if (typeof v === 'number') {
+        return Number.isInteger(v) && v >= 0 && v <= EXTERNAL_MAX ? v : 'bad';
+      }
+      if (typeof v === 'string' && /^\d{1,9}$/.test(v.trim())) {
+        const n = Number(v.trim());
+        return n <= EXTERNAL_MAX ? n : 'bad';
+      }
+      return 'bad';
+    };
+    const visitors = num('visitors');
+    const views = num('views');
+    if (visitors === 'bad' || views === 'bad') {
+      return { ok: false, error: `«${periodLabel(p)}»: нужно целое число от 0 до ${EXTERNAL_MAX} или пустое поле.` };
+    }
+    if (visitors !== null || views !== null) filled = true;
+    periods[p] = { visitors, views };
+  }
+  return { ok: true, periods, empty: !filled };
+}
+
+/** Как цифры лежат в settings. */
+export function encodeExternalCounts(periods: Record<number, ExternalCount>, at: string): string {
+  return JSON.stringify({ at, periods: Object.fromEntries(METRIKA_PERIODS.map((p) => [String(p), periods[p] ?? { visitors: null, views: null }])) });
+}
+
+/** Чтение из settings: мусор и старые записи читаются как «ничего не внесено». */
+export function decodeExternalCounts(raw: string | null | undefined): ExternalCounts {
+  const empty = emptyExternalCounts();
+  if (!raw) return empty;
+  try {
+    const v = obj(JSON.parse(raw));
+    const at = typeof v['at'] === 'string' ? (v['at'] as string) : null;
+    const src = obj(v['periods']);
+    for (const p of METRIKA_PERIODS) {
+      const row = obj(src[String(p)]);
+      const n = (k: string): number | null => {
+        const x = row[k];
+        return typeof x === 'number' && Number.isFinite(x) && x >= 0 ? Math.round(x) : null;
+      };
+      empty.periods[p] = { visitors: n('visitors'), views: n('views') };
+    }
+    empty.at = at;
+    return empty;
+  } catch {
+    return emptyExternalCounts();
+  }
+}
+
+/** Цифры периода, который сейчас открыт в медиаките (нет — null). */
+export function externalFor(all: ExternalCounts, days: number): (ExternalCount & { at: string | null }) | null {
+  const row = all.periods[days];
+  if (!row || (row.visitors === null && row.views === null)) return null;
+  return { visitors: row.visitors, views: row.views, at: all.at };
+}
+
+/* ------------------------------------------------------------------ */
 /* CSV                                                                 */
 /* ------------------------------------------------------------------ */
 
@@ -838,6 +946,8 @@ export interface AudiencePageOpts {
   board: { onBoard: number; last30Arrived: number; last30Cities: number; viewsTotal: number } | null;
   /** Этот браузер помечен как «свой» (куки OWN_COOKIE). */
   ownExcluded?: boolean;
+  /** Цифры Яндекс.Метрики за этот период, внесённые владельцем (нет — null). */
+  external?: (ExternalCount & { at: string | null }) | null;
 }
 
 /** Страница «Статистика аудитории» — как в примере биржи. */
@@ -918,18 +1028,41 @@ export function renderAudiencePage(opts: AudiencePageOpts): string {
     (rows.length > 0 ? rows.map((r) => `${esc(r.name)} ${r.visitors}`).join(' · ') : '—');
   const mkGeo = (rows: Array<{ country: string; visitors: number }>) =>
     (rows.length > 0 ? rows.map((r) => `${countryFlag(r.country)} ${esc(countryName(r.country))} ${r.visitors}`).join(' · ') : '—');
+  // вторая цифра аудитории — независимая (Яндекс.Метрика), вносит владелец
+  const ext = opts.external ?? null;
+  const externalBlock = (() => {
+    if (!ext) {
+      return '<p class="plain">Независимая цифра Яндекс.Метрики не внесена: в админке, вкладка «настройки» → «Сверка с Яндекс.Метрикой», впишите, что показал её отчёт «Обзор» за этот период. Тогда обе цифры печатаются рядом — с поправкой на разную методику.</p>';
+    }
+    const row = (label: string, mine: string, their: string) => `<tr><td>${label}</td><td>${mine}</td><td>${their}</td></tr>`;
+    const dash = (n: number | null) => (n === null ? '—' : String(n));
+    const theirsPerDay = ext.visitors === null ? null : Math.round(ext.visitors / Math.max(1, a.days));
+    const at = ext.at
+      ? ` Цифры сняты из интерфейса Метрики и внесены ${fmtDayRu(ext.at.slice(0, 10))} ${ext.at.slice(0, 4)} года — сверяйте период.`
+      : '';
+    return `<table class="stats-table stats-table-wide">
+      <thead><tr><th>За ${periodLabel(a.days)}</th><th>наш счётчик</th><th>Яндекс.Метрика (${METRIKA_ID})</th></tr></thead>
+      <tbody>
+        ${row('Посетителей в день (среднее)', String(a.avgUniques), dash(theirsPerDay))}
+        ${row('Уникальных за период', `${a.uniquesSum} — сумма суточных`, ext.visitors === null ? '—' : `${ext.visitors} — без дублей за период`)}
+        ${row('Просмотров', String(a.views), dash(ext.views))}
+      </tbody>
+    </table>
+    <p class="plain">Сопоставимая строка — «посетителей в день»: Метрика считает уникальных за весь период (один человек в понедельник и в четверг — один посетитель), наш счётчик — сумму суточных уникальных, поэтому в строке «уникальных за период» наше число больше даже на тех же самых людях. Просмотры мы считаем только для контентных страниц доски: /admin и «страница не найдена» в них не входят, а в Метрике входят.${at}</p>`;
+  })();
+
   const metrikaSection = (() => {
     if (!mk || mk.loaded + mk.blocked === 0) {
       const none = mk && mk.unknown > 0
         ? `Показаний прибора пока нет: ${mk.unknown} ${plural(mk.unknown, 'посетитель', 'посетителя', 'посетителей')} за период закрыли страницу раньше проверки или пришли со старым app.js из кэша. Доля загрузок появится, когда наберётся день-два данных.`
         : 'Показаний ещё нет: прибор заработал с этой версии, цифры появятся через день-два.';
-      return `${mkHead}${mkWhy}<p class="plain">${none}</p>`;
+      return `${mkHead}${externalBlock}${mkWhy}<p class="plain">${none}</p>`;
     }
     const measured = mk.loaded + mk.blocked;
     const pct = (n: number) => String(Math.round((n / measured) * 1000) / 10).replace('.', ',');
     const per = (views: number, visitors: number) => (visitors > 0 ? (views / visitors).toFixed(1).replace('.', ',') : '—');
     const dcShare = (dc: number, views: number) => (views > 0 ? `${Math.round((dc / views) * 100)}%` : '—');
-    return `${mkHead}${mkWhy}
+    return `${mkHead}${externalBlock}${mkWhy}
     <table class="stats-table stats-table-wide">
       <thead><tr><th> </th><th>Метрика загрузилась</th><th>Не загрузилась</th></tr></thead>
       <tbody>
