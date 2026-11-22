@@ -12,6 +12,7 @@
  */
 import type { Env } from './types';
 import { plural } from './format';
+import { METRIKA_ID } from './metrika';
 
 /* ------------------------------------------------------------------ */
 /* Классификация                                                       */
@@ -263,6 +264,11 @@ export function ensureStatTables(env: Env): Promise<void> {
           day TEXT NOT NULL, vid TEXT NOT NULL,
           score INTEGER NOT NULL DEFAULT 0, flags TEXT NOT NULL DEFAULT '',
           updated_at TEXT NOT NULL, PRIMARY KEY (day, vid))`),
+        // сверка с Яндекс.Метрикой: загрузился ли её счётчик у этого
+        // посетителя дня (наш маячок блокировщики не режут, Метрику — режут)
+        env.DB.prepare(`CREATE TABLE IF NOT EXISTS stat_js_ym (
+          day TEXT NOT NULL, vid TEXT NOT NULL, ok INTEGER NOT NULL,
+          updated_at TEXT NOT NULL, PRIMARY KEY (day, vid))`),
         // Просмотры конкретных заявок (отчёт «Самые просматриваемые»). Одна
         // строка на человека в сутки на заявку (PRIMARY KEY day+listing+vid):
         // обновление страницы не накручивает счётчик. bot/own — чтобы считать
@@ -395,9 +401,21 @@ export async function setOwnVisitor(
  *  `signals` — JSON с признаками браузера из маячка (параметр ?s=): посетители,
  *  набравшие AUTO_SCORE и больше, уходят в stat_js_flags и в живые агрегаты
  *  медиакита не попадают (headless-фермы тоже исполняют JS). */
+/** Флаг прибора сверки с Метрикой: `?ym=1` — её счётчик загрузился,
+ *  `?ym=0` — нет, всё остальное (нет параметра, мусор) — не измерено. */
+export function metrikaFlag(raw: string | null | undefined): boolean | null {
+  if (raw === '1') return true;
+  if (raw === '0') return false;
+  return null;
+}
+
 export async function confirmJsVisit(
   env: Env,
-  v: { ip: string; ua: string; signals?: string | null; country?: string | null }
+  v: {
+    ip: string; ua: string; signals?: string | null; country?: string | null;
+    /** Загрузился ли счётчик Яндекс.Метрики (прибор сверки, v0.4.72). */
+    metrika?: boolean | null;
+  }
 ): Promise<void> {
   const ua = classifyUserAgent(v.ua);
   if (ua.bot) return;
@@ -405,6 +423,15 @@ export async function confirmJsVisit(
   const day = new Date().toISOString().slice(0, 10);
   const vid = await visitorId(v.ip, v.ua, day, await ensureSalt(env));
   await env.DB.prepare('INSERT OR IGNORE INTO stat_js (day, vid) VALUES (?, ?)').bind(day, vid).run();
+  if (v.metrika !== null && v.metrika !== undefined) {
+    // «загрузилась» перевешивает «не загрузилась»: счётчик мог быть вырезан
+    // на одной странице (кэш расширения) и догрузиться на другой
+    await env.DB.prepare(
+      `INSERT INTO stat_js_ym (day, vid, ok, updated_at) VALUES (?, ?, ?, ?)
+       ON CONFLICT(day, vid) DO UPDATE SET
+         ok = MAX(ok, excluded.ok), updated_at = excluded.updated_at`
+    ).bind(day, vid, v.metrika ? 1 : 0, new Date().toISOString()).run();
+  }
   const sig = scoreClientSignals(v.signals ?? '', v.ua, v.country ?? null);
   if (sig.score >= AUTO_SCORE) {
     // повторные маячки того же посетителя дня: берём максимум оценки
@@ -435,6 +462,7 @@ export async function pruneVisitStats(env: Env): Promise<void> {
   await env.DB.batch([
     env.DB.prepare("DELETE FROM stat_views WHERE day < date('now', '-90 days')"),
     env.DB.prepare("DELETE FROM stat_js WHERE day < date('now', '-90 days')"),
+    env.DB.prepare("DELETE FROM stat_js_ym WHERE day < date('now', '-90 days')"),
     env.DB.prepare("DELETE FROM stat_item_views WHERE day < date('now', '-400 days')"),
     // метки автоматов живут столько же, сколько просмотры заявок:
     // «просмотров карточек людьми» — счётчик за всё время
@@ -457,10 +485,40 @@ export interface AudienceDaily { day: string; uniques: number; views: number; bo
 const LIVE_JOIN = `JOIN stat_js j ON j.day = v.day AND j.vid = v.vid
    AND NOT EXISTS (SELECT 1 FROM stat_js_flags f WHERE f.day = v.day AND f.vid = v.vid AND f.score >= ${AUTO_SCORE})`;
 
+/** Сверка с Метрикой: LEFT JOIN — посетитель без показания прибора остаётся
+ *  в выборке как «не измерено» (COALESCE(y.ok, -1)), иначе доля загрузок
+ *  считалась бы только по тем, кто досидел на странице до проверки. */
+const YM_JOIN = 'LEFT JOIN stat_js_ym y ON y.day = v.day AND y.vid = v.vid';
+
 /* Без «своих» визитов: владелец сайта заходит на доску сам, и эти просмотры
    не должны попадать ни в медиакит, ни в оценку поискового трафика
    (повод — «РБ это я мог быть» в разборе Search Console). */
 const NOT_OWN = 'AND v.vid NOT IN (SELECT vid FROM stat_own)';
+
+/** Прибор сверки с Яндекс.Метрикой: у кого из живых посетителей загрузился
+ *  её счётчик, а у кого его вырезали (блокировщик рекламы или автомат). */
+export interface MetrikaCheck {
+  /** Живых посетителей за период (сумма суточных) — знаменатель. */
+  total: number;
+  /** Счётчик Метрики загрузился. */
+  loaded: number;
+  /** Счётчик не загрузился. */
+  blocked: number;
+  /** Прибор не измерил: страница закрыта до проверки, app.js из кэша,
+   *  лента ресурсов браузера пуста или переполнена. */
+  unknown: number;
+  loadedViews: number;
+  blockedViews: number;
+  /** Просмотры из дата-центров и VPN в каждой группе. */
+  loadedDcViews: number;
+  blockedDcViews: number;
+  loadedCountries: Array<{ country: string; visitors: number }>;
+  blockedCountries: Array<{ country: string; visitors: number }>;
+  loadedDevices: Array<{ name: string; visitors: number }>;
+  blockedDevices: Array<{ name: string; visitors: number }>;
+  loadedSources: Array<{ name: string; visitors: number }>;
+  blockedSources: Array<{ name: string; visitors: number }>;
+}
 
 export interface AudienceStats {
   days: number;
@@ -490,6 +548,9 @@ export interface AudienceStats {
   referrers: Array<{ host: string; views: number; share: number }>;
   pages: Array<{ name: string; views: number; share: number }>;
   bot: { total: number; active: number; groups: number; privates: number };
+  /** Сверка с Яндекс.Метрикой. Поле появилось в 0.4.72 — у старых снимков
+   *  его нет, поэтому оно необязательное. */
+  metrika?: MetrikaCheck;
 }
 
 /** Последние N дней (UTC), включая сегодня — для нулей в графике. */
@@ -510,7 +571,8 @@ export async function gatherVisitStats(env: Env, days: number): Promise<Audience
 
   // порядок важен: ownRes — счётчик «своих» просмотров, botRes — чат-боты,
   // autoRes — сколько срезано браузерных автоматов (по дням)
-  const [liveByDay, rawByDay, geo, dcRes, devRes, osRes, srcRes, refRes, pageRes, ownRes, botRes, autoRes] = await Promise.all([
+  const [liveByDay, rawByDay, geo, dcRes, devRes, osRes, srcRes, refRes, pageRes, ownRes, botRes, autoRes,
+    ymRes, ymGeoRes, ymDevRes, ymSrcRes] = await Promise.all([
     env.DB.prepare(
       `SELECT v.day, COUNT(DISTINCT v.vid) AS uniques, COUNT(*) AS views
        FROM stat_views v ${LIVE_JOIN} WHERE v.day >= ? AND v.bot = 0 ${NOT_OWN} GROUP BY v.day`
@@ -566,6 +628,38 @@ export async function gatherVisitStats(env: Env, days: number): Promise<Audience
        JOIN stat_js_flags f ON f.day = v.day AND f.vid = v.vid AND f.score >= ${AUTO_SCORE}
        WHERE v.day >= ? AND v.bot = 0 ${NOT_OWN} GROUP BY v.day`
     ).bind(from).all(),
+    /* -------- сверка с Яндекс.Метрикой (v0.4.72) --------
+       Ok-признак живёт в stat_js_ym; LEFT JOIN оставляет в выборке тех, у
+       кого показания нет (-1 = «не измерено»). LIMIT не ставим: пар
+       «группа × страна/устройство/источник» десятки, а не тысячи. */
+    env.DB.prepare(
+      `SELECT COALESCE(y.ok, -1) AS ok, COUNT(DISTINCT v.vid) AS visitors,
+              COUNT(*) AS views, SUM(CASE WHEN v.dc = 1 THEN 1 ELSE 0 END) AS dc
+       FROM stat_views v ${LIVE_JOIN} ${YM_JOIN}
+       WHERE v.day >= ? AND v.bot = 0 ${NOT_OWN} GROUP BY ok`
+    ).bind(from).all(),
+    env.DB.prepare(
+      `SELECT COALESCE(y.ok, -1) AS ok, COALESCE(v.country, '—') AS name,
+              COUNT(DISTINCT v.vid) AS visitors
+       FROM stat_views v ${LIVE_JOIN} ${YM_JOIN}
+       WHERE v.day >= ? AND v.bot = 0 ${NOT_OWN}
+       GROUP BY ok, name ORDER BY ok DESC, visitors DESC`
+    ).bind(from).all(),
+    env.DB.prepare(
+      `SELECT COALESCE(y.ok, -1) AS ok, COALESCE(v.device, '—') AS name,
+              COUNT(DISTINCT v.vid) AS visitors
+       FROM stat_views v ${LIVE_JOIN} ${YM_JOIN}
+       WHERE v.day >= ? AND v.bot = 0 ${NOT_OWN}
+       GROUP BY ok, name ORDER BY ok DESC, visitors DESC`
+    ).bind(from).all(),
+    env.DB.prepare(
+      `SELECT COALESCE(y.ok, -1) AS ok, v.ref_group AS name,
+              COUNT(DISTINCT v.vid) AS visitors
+       FROM stat_views v ${LIVE_JOIN} ${YM_JOIN}
+       WHERE v.day >= ? AND v.bot = 0 ${NOT_OWN}
+         AND v.ref_group IS NOT NULL AND v.ref_group != 'Внутренние'
+       GROUP BY ok, name ORDER BY ok DESC, visitors DESC`
+    ).bind(from).all(),
   ]);
 
   // динамика по дням — живая аудитория; роботы идут отдельным столбцом
@@ -602,6 +696,49 @@ export async function gatherVisitStats(env: Env, days: number): Promise<Audience
   const withShare = <T extends object>(rows: T[], count: (r: T) => number, total: number) =>
     rows.map((r) => ({ ...r, share: total > 0 ? Math.round((count(r) / total) * 1000) / 10 : 0 }));
 
+  /* -------- сверка с Яндекс.Метрикой: собираем группы -------- */
+  const ymGroups = new Map<number, { visitors: number; views: number; dc: number }>();
+  for (const r of (ymRes.results ?? []) as unknown as Array<{ ok: number; visitors: number; views: number; dc: number }>) {
+    ymGroups.set(Number(r.ok), {
+      visitors: Number(r.visitors ?? 0),
+      views: Number(r.views ?? 0),
+      dc: Number(r.dc ?? 0),
+    });
+  }
+  /** Топ-N строк каждой группы (ok = 1 и ok = 0); «не измерено» в разрез не идёт. */
+  const ymSplit = (
+    rows: Array<{ ok: number; name: string; visitors: number }>,
+    limit: number
+  ): Record<1 | 0, Array<{ name: string; visitors: number }>> => {
+    const out: Record<1 | 0, Array<{ name: string; visitors: number }>> = { 1: [], 0: [] };
+    for (const r of rows) {
+      const ok = Number(r.ok);
+      if (ok !== 1 && ok !== 0) continue;
+      if (out[ok].length < limit) out[ok].push({ name: String(r.name), visitors: Number(r.visitors ?? 0) });
+    }
+    return out;
+  };
+  const ymCountry = ymSplit((ymGeoRes.results ?? []) as unknown as Array<{ ok: number; name: string; visitors: number }>, 5);
+  const ymDevice = ymSplit((ymDevRes.results ?? []) as unknown as Array<{ ok: number; name: string; visitors: number }>, 3);
+  const ymSource = ymSplit((ymSrcRes.results ?? []) as unknown as Array<{ ok: number; name: string; visitors: number }>, 4);
+  const ymOf = (ok: 1 | 0 | -1, k: 'visitors' | 'views' | 'dc'): number => ymGroups.get(ok)?.[k] ?? 0;
+  const metrika: MetrikaCheck = {
+    total: uniquesSum,
+    loaded: ymOf(1, 'visitors'),
+    blocked: ymOf(0, 'visitors'),
+    unknown: ymOf(-1, 'visitors'),
+    loadedViews: ymOf(1, 'views'),
+    blockedViews: ymOf(0, 'views'),
+    loadedDcViews: ymOf(1, 'dc'),
+    blockedDcViews: ymOf(0, 'dc'),
+    loadedCountries: ymCountry[1].map((r) => ({ country: r.name, visitors: r.visitors })),
+    blockedCountries: ymCountry[0].map((r) => ({ country: r.name, visitors: r.visitors })),
+    loadedDevices: ymDevice[1],
+    blockedDevices: ymDevice[0],
+    loadedSources: ymSource[1],
+    blockedSources: ymSource[0],
+  };
+
   return {
     days,
     generatedAt: new Date().toISOString(),
@@ -636,6 +773,7 @@ export async function gatherVisitStats(env: Env, days: number): Promise<Audience
       privates: Number((botRes as { total: number } | null)?.total ?? 0)
         - Number((botRes as { groups: number } | null)?.groups ?? 0),
     },
+    metrika,
   };
 }
 
@@ -772,6 +910,42 @@ export function renderAudiencePage(opts: AudiencePageOpts): string {
 
   const period = (n: number) => `<a class="media-period${a.days === n ? ' on' : ''}" href="/mediakit?days=${n}">${n === 1 ? '24 часа' : `${n} дней`}</a>`;
 
+  /* -------- сверка с Яндекс.Метрикой (v0.4.72) -------- */
+  const mk = a.metrika;
+  const mkHead = '<h2 class="rule-head">Сверка с Яндекс.Метрикой</h2>';
+  const mkWhy = `<p class="plain">Наш маячок живёт в том же домене, и блокировщики рекламы его не вырезают; счётчик Метрики (${METRIKA_ID}) грузится с чужого домена mc.yandex.ru — его режут и расширения у людей, и браузеры-автоматы. Поэтому с версии 0.4.72 маячок через несколько секунд после открытия страницы смотрит в ленту ресурсов браузера и докладывает, загрузилась ли Метрика: по доле загрузок видно, какую часть нашей аудитории независимый счётчик не видит и кто эти посетители.</p>`;
+  const mkRows = (rows: Array<{ name: string; visitors: number }>) =>
+    (rows.length > 0 ? rows.map((r) => `${esc(r.name)} ${r.visitors}`).join(' · ') : '—');
+  const mkGeo = (rows: Array<{ country: string; visitors: number }>) =>
+    (rows.length > 0 ? rows.map((r) => `${countryFlag(r.country)} ${esc(countryName(r.country))} ${r.visitors}`).join(' · ') : '—');
+  const metrikaSection = (() => {
+    if (!mk || mk.loaded + mk.blocked === 0) {
+      const none = mk && mk.unknown > 0
+        ? `Показаний прибора пока нет: ${mk.unknown} ${plural(mk.unknown, 'посетитель', 'посетителя', 'посетителей')} за период закрыли страницу раньше проверки или пришли со старым app.js из кэша. Доля загрузок появится, когда наберётся день-два данных.`
+        : 'Показаний ещё нет: прибор заработал с этой версии, цифры появятся через день-два.';
+      return `${mkHead}${mkWhy}<p class="plain">${none}</p>`;
+    }
+    const measured = mk.loaded + mk.blocked;
+    const pct = (n: number) => String(Math.round((n / measured) * 1000) / 10).replace('.', ',');
+    const per = (views: number, visitors: number) => (visitors > 0 ? (views / visitors).toFixed(1).replace('.', ',') : '—');
+    const dcShare = (dc: number, views: number) => (views > 0 ? `${Math.round((dc / views) * 100)}%` : '—');
+    return `${mkHead}${mkWhy}
+    <table class="stats-table stats-table-wide">
+      <thead><tr><th> </th><th>Метрика загрузилась</th><th>Не загрузилась</th></tr></thead>
+      <tbody>
+        <tr><td>Посетителей</td><td><b>${mk.loaded}</b> · ${pct(mk.loaded)}% измеренных</td><td><b>${mk.blocked}</b> · ${pct(mk.blocked)}%</td></tr>
+        <tr><td>Просмотров</td><td>${mk.loadedViews}</td><td>${mk.blockedViews}</td></tr>
+        <tr><td>Страниц на посетителя</td><td>${per(mk.loadedViews, mk.loaded)}</td><td>${per(mk.blockedViews, mk.blocked)}</td></tr>
+        <tr><td>Просмотров из дата-центров и VPN</td><td>${mk.loadedDcViews} · ${dcShare(mk.loadedDcViews, mk.loadedViews)}</td><td>${mk.blockedDcViews} · ${dcShare(mk.blockedDcViews, mk.blockedViews)}</td></tr>
+        <tr><td>Страны</td><td>${mkGeo(mk.loadedCountries)}</td><td>${mkGeo(mk.blockedCountries)}</td></tr>
+        <tr><td>Устройства</td><td>${mkRows(mk.loadedDevices)}</td><td>${mkRows(mk.blockedDevices)}</td></tr>
+        <tr><td>Источники</td><td>${mkRows(mk.loadedSources)}</td><td>${mkRows(mk.blockedSources)}</td></tr>
+      </tbody>
+    </table>
+    <p class="plain">Как читать: если «не загрузилась» — это Беларусь, телефоны, заходы из Telegram и две-три страницы на посетителя, значит Метрику режут блокировщики рекламы и наша цифра ближе к правде. Если там чужие страны, дата-центры и одна страница на посетителя — в «живых» сидят браузеры-автоматы, и доверять надо цифре Метрики.</p>
+    ${mk.unknown > 0 ? `<p class="plain">Не измерено: ${mk.unknown} ${plural(mk.unknown, 'посетитель', 'посетителя', 'посетителей')} из ${mk.total} — страница закрыта раньше проверки, app.js пришёл из кэша без прибора или ленту ресурсов браузера прочитать не удалось. В долю загрузок они не входят.</p>` : ''}`;
+  })();
+
   return `<!doctype html>
 <html lang="ru">
 <head>
@@ -827,6 +1001,8 @@ export function renderAudiencePage(opts: AudiencePageOpts): string {
 
   ${board}
 
+  ${metrikaSection}
+
   <h2 class="rule-head">Динамика по дням</h2>
   <div class="media-legend">Уникальные посетители<i style="background:var(--accent)"></i> Просмотры страниц<i style="background:var(--line-strong);opacity:.45"></i></div>
   <div class="media-chart">${bars}</div>
@@ -859,6 +1035,7 @@ export function renderAudiencePage(opts: AudiencePageOpts): string {
     <li>География, устройства, операционные системы, источники и страницы считаются только по живой аудитории (подтверждённой маячком): боты, подделывающие браузерные User-Agent, приходят в основном из дата-центров и сильно искажают сырую картину.</li>
     <li>География — по IP-адресу (Cloudflare). Посетители через VPN учитываются по стране VPN-сервера и отмечаются отдельной строкой.</li>
     <li>Источник трафика определяется по заголовку Referer при входе на сайт; переходы внутри сайта не считаются.</li>
+    <li>Сверка с Яндекс.Метрикой: маячок смотрит в ленту ресурсов браузера (через 3 и 12 секунд после открытия страницы) и сообщает, загрузился ли её счётчик с mc.yandex.ru. Доля считается только по измеренным: посетители без показания (страница закрыта раньше проверки, app.js из кэша без прибора, лента ресурсов пуста или переполнена) показаны отдельной строкой «не измерено» и в долю не входят.</li>
     <li>Даты — по UTC. Сырые данные хранятся 90 дней, затем удаляются.</li>
   </ul>
 

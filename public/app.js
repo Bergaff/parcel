@@ -3275,6 +3275,34 @@ function bindAdmin() {
 
 /* ---------- шапка и прочее ---------- */
 
+/* ---------- Сверка с Яндекс.Метрикой (v0.4.72) ---------- */
+/* Наш маячок живёт в том же домене, и его не вырезает ни один блокировщик.
+   Счётчик Метрики грузится с чужого домена mc.yandex.ru — его режут и
+   расширения у людей, и браузеры-автоматы (stealth-настройки headless-ферм
+   блокируют известную аналитику по умолчанию). Сверять наши «живые» цифры с
+   Метрикой напрямую поэтому нельзя: за неделю 16–22.11.2026 медиакит насчитал
+   496 посетителей и 595 просмотров, Метрика — 145 и 263. Прибор отвечает на
+   вопрос «кто эти лишние»: маячок смотрит в ленту ресурсов браузера и
+   сообщает, состоялась ли загрузка с mc.yandex.*. Не измерить — лучше, чем
+   соврать: при пустой или переполненной ленте (лимит 250 записей) молчим. */
+let metrikaReported = false;
+
+function reportMetrikaLoad(final) {
+  if (metrikaReported) return;
+  let entries;
+  try { entries = performance.getEntriesByType('resource'); } catch { return; }
+  if (!entries) return;
+  // заблокированный запрос в ленте либо не появляется вовсе, либо появляется
+  // нулевым (responseEnd/duration/transferSize = 0) — такой загрузкой не считаем
+  // та же проверка подстрокой, что и в инлайн-маячке SEO-страниц: два счётчика
+  // должны видеть одно и то же, иначе доли несравнимы
+  const loaded = entries.some((e) => String(e.name).indexOf('//mc.yandex.') !== -1
+    && (e.responseEnd > 0 || e.transferSize > 0 || e.duration > 0));
+  if (!loaded && (!final || entries.length === 0 || entries.length >= 250)) return;
+  metrikaReported = true;
+  try { fetch(`/api/visit-confirm?ym=${loaded ? 1 : 0}`, { keepalive: true }).catch(() => {}); } catch { /* не важно */ }
+}
+
 function setToday() {
   const now = new Date();
   $('#today').textContent = `${WEEKDAYS[now.getDay()]}, ${now.getDate()} ${MONTHS_SHORT[now.getMonth()]}`;
@@ -3310,6 +3338,10 @@ async function init() {
   } catch {
     try { fetch('/api/visit-confirm', { keepalive: true }).catch(() => {}); } catch { /* не важно */ }
   }
+  // сверка с Метрикой: первая проверка через 3 с (tag.js обычно успевает),
+  // окончательная — через 12 с, когда медленный мобильный точно догрузился
+  setTimeout(() => reportMetrikaLoad(false), 3000);
+  setTimeout(() => reportMetrikaLoad(true), 12000);
 
   setToday();
   bindBoard();

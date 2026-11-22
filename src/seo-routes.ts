@@ -588,6 +588,32 @@ ${opts.body}
     } catch (e) {
       try { fetch('/api/visit-confirm', { keepalive: true }).catch(function () {}); } catch (e2) { /* не важно */ }
     }
+    // сверка с Яндекс.Метрикой (то же, что reportMetrikaLoad в public/app.js):
+    // наш маячок блокировщики не режут, а счётчик Метрики грузится с чужого
+    // домена mc.yandex.ru — по доле загрузок видно, какую часть аудитории
+    // независимый счётчик не видит и кто эти посетители (страны, устройства,
+    // дата-центры — в /mediakit). Не измерить лучше, чем соврать: при пустой
+    // или переполненной ленте ресурсов (лимит 250 записей) ничего не шлём.
+    var __ymSent = false;
+    function __ymProbe(final) {
+      if (__ymSent) return;
+      var res;
+      try { res = performance.getEntriesByType('resource'); } catch (e3) { return; }
+      if (!res) return;
+      var loaded = false;
+      for (var i = 0; i < res.length; i++) {
+        var e = res[i];
+        // проверка подстрокой, не регуляркой: этот скрипт живёт внутри
+        // шаблонной строки страницы, и \/ в ней превращается в // — комментарий
+        if (e.name.indexOf('//mc.yandex.') !== -1
+          && (e.responseEnd > 0 || e.transferSize > 0 || e.duration > 0)) { loaded = true; break; }
+      }
+      if (!loaded && (!final || res.length === 0 || res.length >= 250)) return;
+      __ymSent = true;
+      try { fetch('/api/visit-confirm?ym=' + (loaded ? 1 : 0), { keepalive: true }).catch(function () {}); } catch (e4) { /* не важно */ }
+    }
+    setTimeout(function () { __ymProbe(false); }, 3000);
+    setTimeout(function () { __ymProbe(true); }, 12000);
     try {
       if (!localStorage.getItem('poputka_cookie_ok')) {
         var cookieNote = document.getElementById('cookie-note');

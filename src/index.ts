@@ -9,8 +9,8 @@ import { buildCarryHubPage, buildCarryPage, buildLlmsTxt, carryOgSpec, carryWord
 import { carryPaths, resolveCarryPage } from './carry-pages';
 import { checkMediaCredentials, gatherMediaStats, getCookie, isMediaAuthed, mediaCookieValue, renderLoginPage } from './mediakit';
 import {
-  confirmJsVisit, gatherVisitStats, isTrackablePage, OWN_COOKIE, pruneVisitStats, renderAudiencePage, setOwnVisitor,
-  renderDailyCsv, trackPageView, trackItemView,
+  confirmJsVisit, gatherVisitStats, isTrackablePage, metrikaFlag, OWN_COOKIE, pruneVisitStats, renderAudiencePage,
+  setOwnVisitor, renderDailyCsv, trackPageView, trackItemView,
 } from './visit-stats';
 import { getIp, rateLimit, sanitizeCity, sanitizeText, escapeHtml, hasContactHint, isRussianCity, mskTodayIso, normalizeContacts, countryInsteadOfCity, countryNotCityMessage } from './util';
 import { groupDuplicates } from './dedupe';
@@ -117,6 +117,8 @@ app.get('/api/visit-confirm', (c) => {
       ua: c.req.header('user-agent') ?? '',
       signals: (c.req.query('s') ?? '').slice(0, 2000),
       country: cf?.country ?? null,
+      // прибор сверки: загрузился ли счётчик Метрики (?ym=1|0, см. app.js)
+      metrika: metrikaFlag(c.req.query('ym')),
     }).catch(() => undefined)
   );
   return c.body(null, 204);
