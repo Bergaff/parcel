@@ -17,6 +17,7 @@ import { escapeHtml } from './util';
 import { fmtDayShort, plural } from './format';
 import { breadcrumbsLd, faqPageLd, itemListLd, SITE_NAME, type Crumb } from './seo';
 import { crumbs, footRoutes, mastheadData, routePathFor, seoPageShell, type OgCardSpec } from './seo-routes';
+import { adSlotsHtml } from './ads';
 import { renderRowHtml } from './ssr';
 import { CARRY_PAGES, resolveCarryPage, type CarryPage } from './carry-pages';
 import {
@@ -174,6 +175,7 @@ export async function buildCarryPage(env: Env, slug: string, origin: string): Pr
     <p class="colophon">Не нашли попутку на нужную дату? Разместите просьбу — это бесплатно и занимает минуту: <a href="/new">форма на сайте</a>${botLine}.</p>`;
 
   return seoPageShell({
+    adsHtml: adSlotsHtml(env),
     ...head,
     title,
     description,
@@ -270,6 +272,7 @@ export async function buildCarryHubPage(env: Env, origin: string): Promise<strin
     <p class="colophon">Тема не найдена? Всё равно разместите заявку — водители читают описания: <a href="/new">форма на сайте</a>.</p>`;
 
   return seoPageShell({
+    adsHtml: adSlotsHtml(env),
     ...head,
     title,
     description,

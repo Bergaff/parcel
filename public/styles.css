@@ -855,3 +855,31 @@ button { font-family: inherit; }
 .carry-routes { list-style: none; padding: 0; margin: 12px 0 0; display: grid; gap: 6px; font-size: 15px; }
 .carry-routes .num { color: var(--muted); font-size: 13.5px; }
 .carry-routes .r-arrow { color: var(--accent); margin: 0 4px; font-weight: 400; }
+
+/* ---------- Боковые рекламные слоты (v0.4.71, src/ads.ts) ----------
+   Пустое место по бокам есть только на широком экране: колонка сайта 1000px,
+   два блока по 160px и поля до текста — итого 1360px. Ниже слоты не
+   показываются вовсе, поэтому на телефоне и планшете рекламы нет.
+   Числа обязаны совпадать с константами src/ads.ts (тест сверяет их
+   дословно): если сеть получит блок другого размера, чем зарезервировано,
+   вёрстка поедет, а вместе с ней — CLS в Core Web Vitals.
+   position: fixed и зарезервированный размер означают, что слот ничего не
+   вытесняет: текст не прыгает ни при загрузке блока, ни при его отсутствии. */
+.ad-slot { display: none; }
+@media (min-width: 1360px) {
+  .ad-slot {
+    display: block;
+    position: fixed;
+    top: 96px;
+    width: 160px;
+    height: 600px;
+    overflow: hidden;
+    /* ниже плашки про cookies (70) и тоста: реклама не должна их перекрывать */
+    z-index: 5;
+  }
+  /* 500 (половина колонки) + 16 (поле до текста) + 160 (блок) = 676 от центра */
+  .ad-slot-left { left: calc(50% - 676px); }
+  .ad-slot-right { right: calc(50% - 676px); }
+  /* сеть может вставить свой iframe или картинку — в зарезервированном окне */
+  .ad-slot iframe, .ad-slot img, .ad-slot ins, .ad-slot div { max-width: 100%; }
+}

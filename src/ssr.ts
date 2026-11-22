@@ -16,6 +16,7 @@ import type { Env, Listing } from './types';
 import { escapeHtml, mskTodayIso, normalizeContacts, routeStops } from './util';
 import { agoText, fmtDateWithYear, fmtDayShort, fmtWeight, plural, MONTHS_SHORT, WEEKDAY_NAMES } from './format';
 import { headMeta, jsonLdAll } from './seo';
+import { AD_COOKIE_SENTENCE, adPrivacyBlock, adSlotsHtml } from './ads';
 
 export type View = 'list' | 'item' | 'new' | 'how' | 'bot' | 'telegram' | 'terms' | 'privacy' | 'admin';
 
@@ -368,6 +369,15 @@ export async function renderShell(env: Env, opts: ShellOptions): Promise<string>
     '</body>',
     `  <script>window.__SSR__ = ${JSON.stringify(ssr).replace(/</g, '\\u003c')};</script>\n</body>`
   );
+
+  // Рекламные слоты и честные формулировки про них (src/ads.ts). В админке
+  // блоков нет: это рабочий инструмент владельца, а не витрина. Заменяем
+  // функцией, а не строкой-образцом: в сниппете сети может встретиться «$&»,
+  // и обычный replace развернул бы его в подстановку, испортив код блока.
+  const ads = opts.view === 'admin' ? '' : adSlotsHtml(env);
+  html = html.replace('<!--ADS:SLOTS-->', () => ads);
+  html = html.replace('<!--ADS:COOKIE-->', () => (ads ? AD_COOKIE_SENTENCE : ''));
+  html = html.replace('<!--ADS:PRIVACY-->', () => (ads ? adPrivacyBlock() : ''));
 
   return html;
 }

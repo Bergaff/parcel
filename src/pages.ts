@@ -16,6 +16,7 @@ import { breadcrumbsLd, itemListLd, listingLd, webSiteLd, faqPageLd, SITE_NAME }
 import { isArchived, renderDetailHtml, renderRowsHtml, renderShell, readShellTemplate, type View } from './ssr';
 import { seoPageShell, routePathFor, mastheadData } from './seo-routes';
 import { METRIKA_SNIPPET } from './metrika';
+import { adSlotsHtml } from './ads';
 import { listMonthStats, refreshStats, parseMonthPayload, fallbackSummary, type MonthStat } from './stats';
 import { getMonthSnapshot } from './store';
 import { fmtAmount, CURRENCY_LABEL } from './price';
@@ -470,6 +471,7 @@ ${months.map(monthRowHtml).join('\n')}
   }
 
   const html = seoPageShell({
+    adsHtml: adSlotsHtml(env),
     ...(await mastheadData(env)),
     title: `Итоги месяца на доске попутных передач — сколько заявок и по чём | ${SITE_NAME}`,
     description: 'Статистика доски попутных передач по месяцам: сколько объявлений опубликовано, какие направления самые живые и какая средняя цена передачи в евро, злотых и рублях.',
@@ -577,6 +579,7 @@ ${summaryHtml}
   };
 
   const html = seoPageShell({
+    adsHtml: adSlotsHtml(env),
     ...(await mastheadData(env)),
     title: `Итоги ${fmtPeriodGen(month)}: ${stat.total} ${plural(stat.total, 'объявление', 'объявления', 'объявлений')}, направления и цены | ${SITE_NAME}`,
     description: desc || `Итоги ${fmtPeriodGen(month)} на доске попутных передач: ${stat.total} объявлений, ${stat.directions} направлений и средние цены.`,

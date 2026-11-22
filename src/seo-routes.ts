@@ -20,6 +20,7 @@
 import type { Env, Listing } from './types';
 import { escapeHtml } from './util';
 import { METRIKA_SNIPPET } from './metrika';
+import { AD_COOKIE_SENTENCE, adSlotsHtml } from './ads';
 import {
   getChatLinks, getCounts, listCityStats, listListings, listRoutePairs, listSitemapItems,
   type CityStat, type RoutePair,
@@ -474,7 +475,12 @@ export function seoPageShell(opts: {
   /** «на доске N объявлений» и вкладка «Бот» в шапке — как на главной */
   boardTotal?: number;
   botUsername?: string | null;
+  /** HTML боковых рекламных слотов (adSlotsHtml в src/ads.ts). Пусто — блоков
+   *  нет, и обещание «без рекламных cookies» в плашке остаётся в силе. */
+  adsHtml?: string;
 }): string {
+  // слоты включены — значит, в плашке про cookies нужна честная фраза про сеть
+  const ads = opts.adsHtml ?? '';
   return `<!DOCTYPE html>
 <html lang="ru">
 <head>
@@ -556,7 +562,7 @@ ${opts.body}
     <p class="foot-meta">нашли фейк — жалоба из карточки объявления</p>
   </footer>
   <div id="cookie-note" class="cookie-note" hidden>
-    <span>Для статистики посещений сайт использует Яндекс.Метрику (cookies, запись сессий); localStorage нужен только для работы доски.</span>
+    <span>Для статистики посещений сайт использует Яндекс.Метрику (cookies, запись сессий)${ads ? AD_COOKIE_SENTENCE : ''}; localStorage нужен только для работы доски.</span>
     <button type="button" id="cookie-ok">понятно</button>
   </div>
   <script>
@@ -593,6 +599,7 @@ ${opts.body}
       }
     } catch (e) { /* приватный режим — просто не показываем плашку */ }
   </script>
+${ads}
 </body>
 </html>`;
 }
@@ -1036,6 +1043,7 @@ ${noteBlock}
     <p class="colophon">Не нашли рейс на нужную дату? Разместите просьбу — это бесплатно и занимает минуту: <a href="/new">форма на сайте</a> или бот в Telegram.</p>`;
 
   return seoPageShell({
+    adsHtml: adSlotsHtml(env),
     ...(await mastheadData(env)),
     title,
     description,
@@ -1154,6 +1162,7 @@ ${otherCities.length > 0 ? `\n    <h2 class="rule-head">Другие город�
     <p class="colophon">Не нашли нужное направление? Откройте <a href="/">доску</a> и впишите города в поиск — заявки фильтруются по любому маршруту.</p>`;
 
   return seoPageShell({
+    adsHtml: adSlotsHtml(env),
     ...(await mastheadData(env)),
     title,
     description,
@@ -1207,6 +1216,7 @@ export async function buildRoutesIndexPage(env: Env, origin: string): Promise<st
   const totalActive = idx.pairs.reduce((n, p) => n + p.active, 0);
 
   return seoPageShell({
+    adsHtml: adSlotsHtml(env),
     ...(await mastheadData(env)),
     title: `Маршруты передачи посылок — все направления | ${SITE_NAME}`,
     description: 'Все направления передачи посылок попутно: Польша, Беларусь, Украина, Литва, Германия, Чехия и другие. На странице маршрута — живые заявки водителей, цены, вес и контакты.',
@@ -1249,6 +1259,7 @@ export async function buildCitiesIndexPage(env: Env, origin: string): Promise<st
     .join('\n');
 
   return seoPageShell({
+    adsHtml: adSlotsHtml(env),
     ...(await mastheadData(env)),
     title: `Города — откуда и куда передают посылки | ${SITE_NAME}`,
     description: 'Города на доске попутных передач: направления, живые заявки водителей и просьбы передать посылку. Польша, Беларусь, Украина, Литва, Германия и другие страны.',

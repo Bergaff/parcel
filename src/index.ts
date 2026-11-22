@@ -19,6 +19,7 @@ import { forumReachStats, handleTelegramUpdate, notifyAdmins, notifyAdminsConfli
 import { renderOgImage, renderRouteOg } from './og';
 import { cacheableStatus, edgeCache, edgeCacheControl, edgeCacheKey, edgeCacheTtl } from './edge-cache';
 import { METRIKA_SNIPPET } from './metrika';
+import { adsTxt } from './ads';
 import { SITE_VERSION } from './version';
 import {
   buildCitiesIndexPage, buildCityPage, buildItemsSitemap, buildPagesSitemap,
@@ -623,6 +624,20 @@ app.get('/llms.txt', async (c) => {
   const txt = await buildLlmsTxt(c.env, siteOrigin(c.env, c.req.url));
   return new Response(txt, {
     headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=0, s-maxage=3600' },
+  });
+});
+
+/* ads.txt — издательский ID рекламной сети (src/ads.ts): сеть сверяет его при
+ * одобрении площадки и при выплатах. Содержимое задаётся переменной ADS_TXT,
+ * поэтому смена сети не требует деплоя. Пусто — честный 404: пустой ads.txt
+ * сеть читает как ошибку настройки, а отсутствующий — как «площадка без него».
+ * Путь обязательно в run_worker_first (wrangler.toml): иначе на него ответит
+ * assets-слой своей страницей 404, и маршрут «пропадёт» (тот же урок, что с /api/*). */
+app.get('/ads.txt', (c) => {
+  const body = adsTxt(c.env);
+  if (!body) return c.notFound();
+  return new Response(`${body}\n`, {
+    headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=3600' },
   });
 });
 
