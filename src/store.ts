@@ -2,7 +2,7 @@ import type { Env, ListFilters, Listing, ListingInput, ListingSource, ListingSta
 import type { MatchPair, ListingSnapshot } from './match';
 import { listingSnapshot, parseSnapshot } from './match';
 import type { DedupeSubject, DuplicateHit, DuplicateKind } from './dedupe';
-import { pickDuplicate } from './dedupe';
+import { DUPLICATE_TEXT_SIMILARITY, pickDuplicate, textSimilarity } from './dedupe';
 import { admins, hasContactHint, mskDayIso, mskTodayIso, normalizeContacts } from './util';
 import { autoPublishVerdict, doubtLabel, type AutoPublishVerdict } from './auto-publish';
 import { nextRecurringDate } from './parser';
@@ -79,7 +79,11 @@ export function normalizeStops(stops: unknown, fromCity: string, toCity: string)
   return chain;
 }
 
-export async function createListing(env: Env, input: ListingInput): Promise<Listing> {
+export async function createListing(
+  env: Env,
+  input: ListingInput,
+  opts: { approvedCopyOf?: string | null } = {}
+): Promise<Listing> {
   // Колонки *_lc и recurring должны существовать до записи: на проде миграцию
   // могут применить позже деплоя, а без них INSERT упадёт.
   await ensureSearchColumns(env);
@@ -101,7 +105,9 @@ export async function createListing(env: Env, input: ListingInput): Promise<List
   // копии радара): публикуем сразу, если правило выше не вынесло приговор и
   // разбор не сомневается — см. src/auto-publish.ts. Контакты передаём уже
   // нормализованными: номер не должен считаться «контактом в тексте».
-  const autoPublish = auto ? null : autoPublishVerdict(env, { ...input, telegram, phone });
+  const autoPublish = auto
+    ? null
+    : autoPublishVerdict(env, { ...input, telegram, phone, approvedCopyOf: opts.approvedCopyOf ?? null });
   const status = auto ? auto.status : autoPublish?.publish ? 'published' : input.status;
   const hidden = auto ? auto.hidden : input.hidden === true;
   const publishedAt = status === 'published' ? now : null;
@@ -2075,7 +2081,18 @@ export async function createListingSafe(
     const listing = refreshed ?? hit.listing;
     return { listing, created: false, duplicateOf: listing, kind: 'duplicate', why: hit.why };
   }
-  const listing = await createListing(env, input);
+  // «Одобренная копия» (v0.4.74): похожая заявка уже одобрена модератором и
+  // висит на доске, текст почти дословный — поля проверил человек, одобрив
+  // оригинал, поэтому неуверенность парсера новую заявку не держит. Только
+  // опубликованная оригинал и только уверенное совпадение текста: «похожая»
+  // с 60 % текста такой поблажки не получает.
+  const approvedCopyOf = hit
+    && hit.kind === 'similar'
+    && hit.listing.status === 'published'
+    && textSimilarity(input.description, hit.listing.description) >= DUPLICATE_TEXT_SIMILARITY
+    ? hit.listing.id
+    : null;
+  const listing = await createListing(env, input, { approvedCopyOf });
   return {
     listing,
     created: true,

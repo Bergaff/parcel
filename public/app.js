@@ -1007,6 +1007,18 @@ function duplicateNote(l) {
   ]);
 }
 
+/* Почему заявка в очереди, а не на доске: причины считает сервер теми же
+   правилами, что и автопубликацию (src/auto-publish.ts), карточка только
+   показывает. Нет массива в ответе (старый воркер) — молчим, а не врем. */
+function holdNote(l) {
+  const reasons = Array.isArray(l.holdReasons) ? l.holdReasons : [];
+  if (!reasons.length) return null;
+  return el('p', { class: 'hold-note' }, [
+    el('b', { text: '🤔 Автоматически не опубликовано: ' }),
+    `${reasons.join('; ')}.`,
+  ]);
+}
+
 /* Подозрительно далёкая дата выезда: «выезд 29 сентября 2027», добавлено
    30 сентября 2026 — в объявлении была дата без года, день уже прошёл, и
    парсер подставил следующий (src/parser.ts: «если дата без года уже
@@ -1114,6 +1126,7 @@ function adminCard(l, mode = 'pending') {
   return el('article', { class: 'admin-card', 'data-id': l.id }, [
     duplicateNote(l),
     oddDepartureNote(l),
+    holdNote(l),
     el('h3', { class: 'route-line' }, [
       l.fromCity,
       routeArrow(l),

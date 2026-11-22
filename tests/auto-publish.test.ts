@@ -18,8 +18,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { Env, Listing, ListingInput } from '../src/types';
 import {
-  autoPublishEnabled, autoPublishVerdict, doubtNote, doubtsFor, isValidDate, looksLikeCityName,
-  type AutoPublishSubject,
+  autoPublishEnabled, autoPublishVerdict, doubtNote, doubtsFor, holdReasons, isValidDate,
+  looksLikeCityName, type AutoPublishSubject,
 } from '../src/auto-publish';
 import { createListing, createListingSafe } from '../src/store';
 import { broadcastListingToForum, handleTelegramUpdate, listingStatusNote } from '../src/telegram';
@@ -660,5 +660,118 @@ describe('POST /api/listings: ответ говорит правду о стат
     expect(res.status).toBe(202);
     const body = await res.json() as { item: { status: string } };
     expect(body.item.status).toBe('pending');
+  });
+});
+
+/* ------------- одобренная копия и причины простоя (v0.4.74) ------------- */
+
+describe('doubtsFor: «одобренная копия» снимает сомнение «разбирал ИИ»', () => {
+  it('копия одобренной заявки: парсер неуверен, но поля проверил человек — сомнений нет', () => {
+    expect(codes(clean({ source: 'parser', approvedCopyOf: 'existing-1' }))).toEqual([]);
+  });
+
+  it('прочие сомнения остаются: прошедшая дата держит и копию', () => {
+    expect(codes(clean({ source: 'parser', approvedCopyOf: 'existing-1', departureDate: '2026-09-01' }), NOW))
+      .toEqual(['date_past']);
+  });
+});
+
+describe('holdReasons: почему заявка всё ещё в очереди', () => {
+  it('рубильник выключен — причина одна и честная', () => {
+    expect(holdReasons({ ...env, AUTO_PUBLISH_ADMIN: '0' } as Env, clean()))
+      .toEqual(['автопубликация выключена рубильником AUTO_PUBLISH_ADMIN=0 — всё ждёт человека']);
+  });
+
+  it('не админский источник — сказано, откуда заявка', () => {
+    expect(holdReasons(env, clean({ byAdmin: false, source: 'site' }))[0]).toContain('с сайта');
+    expect(holdReasons(env, clean({ byAdmin: false, source: 'parser' }))[0]).toContain('из чата');
+    expect(holdReasons(env, clean({ byAdmin: false, source: 'telegram' }))[0]).toContain('из бота');
+  });
+
+  it('админская с сомнением — причина словами сомнения', () => {
+    expect(holdReasons(env, clean({ source: 'parser' }), NOW))
+      .toEqual(['сообщение разбирал ИИ — правила разбора не были уверены']);
+  });
+
+  it('админская без сомнений — не выдумываем: заявка встала раньше автопубликации', () => {
+    expect(holdReasons(env, clean(), NOW)[0]).toContain('одобрьте вручную');
+  });
+});
+
+describe('createListingSafe: копия одобренной заявки публикуется сама', () => {
+  it('текст тот же, контакт другой, оригинал на доске — «разбирал ИИ» не держит', async () => {
+    const { env: e } = withDb({ seed: [row({ telegram: '@other_driver' })] });
+    const res = await createListingSafe(e, input({ source: 'parser' }));
+    expect(res.kind).toBe('similar');
+    expect(res.listing.status).toBe('published');
+  });
+
+  it('оригинал ещё в очереди — поблажки нет: его поля никто не проверял', async () => {
+    const { env: e } = withDb({ seed: [row({ telegram: '@other_driver', status: 'pending' })] });
+    const res = await createListingSafe(e, input({ source: 'parser' }));
+    expect(res.kind).toBe('similar');
+    expect(res.listing.status).toBe('pending');
+  });
+
+  it('совпадение текста ниже 80 % — это не копия, сомнение остаётся', async () => {
+    const { env: e } = withDb({ seed: [row({
+      telegram: '@other_driver',
+      description: 'возьму посылку до пяти кг, еду машиной через границу, места много, плюс длинный хвост подробностей, чтобы совпадение текстов упало',
+    })] });
+    const res = await createListingSafe(e, input({ source: 'parser' }));
+    expect(res.kind, 'слабое совпадение при разных контактах — не hit вовсе').toBeNull();
+    expect(res.listing.status).toBe('pending');
+  });
+
+  it('не админская копия одобренной заявки — по-прежнему ждёт модератора', async () => {
+    const { env: e } = withDb({ seed: [row({ telegram: '@other_driver' })] });
+    const res = await createListingSafe(e, input({ source: 'parser', byAdmin: false, fromPerson: true }));
+    expect(res.kind).toBe('similar');
+    expect(res.listing.status).toBe('pending');
+  });
+});
+
+/* ---------- серверная проводка: очередь отдаёт причины (v0.4.74) ---------- */
+
+describe('GET /api/admin/listings: причины простоя приезжают с сервера', () => {
+  const ctx = {} as never;
+
+  it('на каждой карточке очереди — holdReasons, посчитанные теми же правилами', async () => {
+    const { env: e } = withDb(
+      { seed: [row({ id: 'pend-1', status: 'pending', published_at: null, source: 'parser', by_admin: 1 })] },
+      { ADMIN_API_TOKEN: 'testkey' }
+    );
+    const res = await worker.fetch(
+      new Request('https://pop-utka.app/api/admin/listings?tab=pending', { headers: { Authorization: 'Bearer testkey' } }),
+      e,
+      ctx
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { items: Array<Record<string, unknown>> };
+    expect(body.items).toHaveLength(1);
+    expect(body.items[0]!.holdReasons).toEqual(['сообщение разбирал ИИ — правила разбора не были уверены']);
+  });
+
+  it('заявка постороннего: причина — не админский аккаунт, а не выдумка', async () => {
+    const { env: e } = withDb(
+      { seed: [row({ id: 'pend-2', status: 'pending', published_at: null, source: 'site', by_admin: 0 })] },
+      { ADMIN_API_TOKEN: 'testkey' }
+    );
+    const res = await worker.fetch(
+      new Request('https://pop-utka.app/api/admin/listings?tab=pending', { headers: { Authorization: 'Bearer testkey' } }),
+      e,
+      ctx
+    );
+    const body = (await res.json()) as { items: Array<Record<string, unknown>> };
+    expect(String(body.items[0]!.holdReasons)).toContain('не админский аккаунт (с сайта)');
+  });
+
+  it('без ключа причины не уезжают: роут под общей защитой админки', async () => {
+    const { env: e } = withDb(
+      { seed: [row({ id: 'pend-1', status: 'pending', published_at: null, source: 'parser', by_admin: 1 })] },
+      { ADMIN_API_TOKEN: 'testkey' }
+    );
+    const res = await worker.fetch(new Request('https://pop-utka.app/api/admin/listings?tab=pending'), e, ctx);
+    expect(res.status).toBe(401);
   });
 });

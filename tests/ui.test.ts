@@ -54,6 +54,7 @@ const server = {
   cleanedIds: [] as string[],
   reports: [] as string[],
   pendingNoContact: false, // вторая заявка в очереди — без контакта
+  secondHoldEmpty: false, // у второй заявки причин простоя нет (пустой массив)
   mediaCreds: null as Loose | null, // сохранённые в админке логин/пароль медиакита
   metrikaPeriods: null as Loose | null, // цифры Яндекс.Метрики, внесённые в админке
   metrikaAt: null as string | null, // когда владелец снял цифры с её отчёта
@@ -206,6 +207,8 @@ function makeFetch(calls: string[]) {
               sourceChat: 'Граница BY-LT-PL', sourceChatId: '-1001234567890',
               sourceMessageId: 153048, sourceChatUsername: 'granica_BY_LT_PL', sourceThreadId: 153043,
               duplicate: { id: ID, kind: 'duplicate', status: 'published', fromCity: 'Варшава', toCity: 'Минск', departureDate: '2030-05-20', why: 'тот же маршрут и даты, контакт совпадает' },
+              // причины простоя считает сервер (src/auto-publish.ts), карточка показывает
+              holdReasons: ['сообщение разбирал ИИ — правила разбора не были уверены'],
             }),
           ];
           if (server.pendingNoContact) {
@@ -219,6 +222,7 @@ function makeFetch(calls: string[]) {
               sourceChat: null,
               fromPerson: true, // сайт без ключа админки — как пометит воркер
               description: 'Возьму посылку по пути, пишите в чат',
+              holdReasons: server.secondHoldEmpty ? [] : ['заявку принёс не админский аккаунт (с сайта) — автопубликация только для админских, эту решает модератор'],
             }));
           }
           // сервер выметает просроченные заявки до показа очереди;
@@ -830,6 +834,33 @@ describe('админка', () => {
     expect(warn!.textContent).toContain('Это повтор');
     expect(warn!.textContent).toContain('тот же маршрут и даты');
     expect((warn!.querySelector('a') as HTMLAnchorElement).getAttribute('href')).toBe(`/item/${ID}`);
+    // причина простоя — на той же карточке: сервер считает, карточка показывает
+    const hold = win.document.querySelector('#admin-list .hold-note') as HTMLElement | null;
+    expect(hold, 'на карточке написано, почему заявка не опубликовалась сама').not.toBeNull();
+    expect(hold!.textContent).toContain('Автоматически не опубликовано');
+    expect(hold!.textContent).toContain('сообщение разбирал ИИ');
+  });
+
+  it('очередь: у заявки постороннего причина — «не админский аккаунт», у чистой причин нет — заметки нет', async () => {
+    server.pendingNoContact = true;
+    byId('admin-refresh').click();
+    await settle(80);
+    const notes = win.document.querySelectorAll('#admin-list .hold-note');
+    expect(notes, 'заметка на каждой карточке с причиной').toHaveLength(2);
+    expect(notes[1]!.textContent).toContain('заявку принёс не админский аккаунт (с сайта)');
+
+    server.secondHoldEmpty = true;
+    byId('admin-refresh').click();
+    await settle(80);
+    const cards = win.document.querySelectorAll('#admin-list .admin-card');
+    expect(cards).toHaveLength(2);
+    expect(cards[0]!.querySelector('.hold-note'), 'у первой причина есть').not.toBeNull();
+    expect(cards[1]!.querySelector('.hold-note'), 'пустой массив причин — без заметки, а не с выдуманной').toBeNull();
+    server.secondHoldEmpty = false;
+    server.pendingNoContact = false;
+    // очередь возвращаем к одной карточке: следующий тест ждёт именно её
+    byId('admin-refresh').click();
+    await settle(80);
   });
 
   it('одобрение дубля предупреждает, что такая заявка уже на доске', async () => {

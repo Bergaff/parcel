@@ -3,6 +3,7 @@ import type { Env, ListingInput, ListingType } from './types';
 import { normalizeCity, parseRecurring } from './parser';
 import { renderListingsCsv } from './listing-csv';
 import { addReport, archiveExpired, autoPublishStats, clearRejected, countPending, createListing, createListingSafe, deleteListing, deleteListings, deleteMatchRun, deleteSetting, findDuplicate, listForDuplicateSweep, ensureChatLinksTable, findRelated, getChatLinks, getSetting, isAdminOrigin, isHiddenRequestInput, lastAiRunAt, lastSerpCheckAt, listAiRuns, listDailyStats, listCarryStats, carryCategoryBoard, listMostViewed, listTopUsernames, listRejected, listSerpHistory, listSerpQueries, isPersonOrigin, listPending, loadStatsSnapshots, pruneDuplicatePending, pruneMatchRuns, pruneRejected, pruneStalePending, archiveFarDepartures, publicListing, relatedListings, getCounts, getListingById, getMatchRun, listAdminBoard, listAllForExport, countFarDepartures, listForMatching, listMatchRuns, listListings, listSourceChats, resetForumStats, saveMatchRun, scrubContactUsernames, setListingPin, setSetting, updateListing, updateListingStatus, upsertChatLink } from './store';
+import { holdReasons } from './auto-publish';
 import type { SerpCheck } from './store';
 import { runAiVisibilityCheck, runSerpCheck, siteDomain } from './seo-watch';
 import { buildCarryHubPage, buildCarryPage, buildLlmsTxt, carryOgSpec, carryWordsFor } from './seo-carry';
@@ -1094,11 +1095,18 @@ app.get('/api/admin/listings', async (c) => {
     : await listPending(c.env, 200);
   // происхождение заявки — штампы «от админа» / «с сайта» / «из чата» /
   // «от другого человека» в карточке
-  const withOrigin = items.map((l) => ({
-    ...l,
-    byAdmin: isAdminOrigin(c.env, l),
-    fromPerson: isPersonOrigin(c.env, l),
-  }));
+  const withOrigin = items.map((l) => {
+    const byAdmin = isAdminOrigin(c.env, l);
+    return {
+      ...l,
+      byAdmin,
+      fromPerson: isPersonOrigin(c.env, l),
+      // Почему заявка всё ещё в очереди: те же правила, что решают
+      // автопубликацию (src/auto-publish.ts). Сервер считает, карточка
+      // показывает — правила не разъезжаются с интерфейсом.
+      holdReasons: holdReasons(c.env, { ...l, byAdmin }),
+    };
+  });
 
   // В очереди модерации помечаем повторы: одно и то же объявление пересылают
   // каждый день, и админ не должен держать в голове, что уже одобрил.
