@@ -461,7 +461,10 @@ export async function logBotChat(env: Env, chatId: string): Promise<void> {
 export async function pruneVisitStats(env: Env): Promise<void> {
   await env.DB.batch([
     env.DB.prepare("DELETE FROM stat_views WHERE day < date('now', '-90 days')"),
-    env.DB.prepare("DELETE FROM stat_js WHERE day < date('now', '-90 days')"),
+    // Метки маячка — 400 дней, как просмотры заявок и метки автоматов:
+    // отчёт «Самые просматриваемые» джойнит stat_js за всё время хранения,
+    // и обрезание в 90 дней молча выбросило бы старые просмотры из отчёта.
+    env.DB.prepare("DELETE FROM stat_js WHERE day < date('now', '-400 days')"),
     env.DB.prepare("DELETE FROM stat_js_ym WHERE day < date('now', '-90 days')"),
     env.DB.prepare("DELETE FROM stat_item_views WHERE day < date('now', '-400 days')"),
     // метки автоматов живут столько же, сколько просмотры заявок:
@@ -481,8 +484,12 @@ export interface AudienceDaily { day: string; uniques: number; views: number; bo
 
 /** Просмотры живой аудитории: посетитель в этот день подтверждён JS-маячком
  *  и его браузер прошёл проверку сигналами (stat_js_flags — headless-фермы,
- *  исполняющие маячок, из живых цифр исключены). */
-const LIVE_JOIN = `JOIN stat_js j ON j.day = v.day AND j.vid = v.vid
+ *  исполняющие маячок, из живых цифр исключены).
+ *  Экспорт — для отчёта просмотров заявок (src/store.ts): «человек» там тот
+ *  же, что в медиаките, — браузер исполнил маячок. Без этого джойна отчёт
+ *  считает ползунков с браузерными User-Agent, которые JavaScript не
+ *  исполняли: владелец видел «12 просмотров» у заявки с одним настоящим. */
+export const LIVE_JOIN = `JOIN stat_js j ON j.day = v.day AND j.vid = v.vid
    AND NOT EXISTS (SELECT 1 FROM stat_js_flags f WHERE f.day = v.day AND f.vid = v.vid AND f.score >= ${AUTO_SCORE})`;
 
 /** Сверка с Метрикой: LEFT JOIN — посетитель без показания прибора остаётся

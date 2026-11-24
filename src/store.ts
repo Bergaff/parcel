@@ -6,6 +6,11 @@ import { DUPLICATE_TEXT_SIMILARITY, pickDuplicate, textSimilarity } from './dedu
 import { admins, hasContactHint, mskDayIso, mskTodayIso, normalizeContacts } from './util';
 import { autoPublishVerdict, doubtLabel, type AutoPublishVerdict } from './auto-publish';
 import { nextRecurringDate } from './parser';
+// «Живой» посетитель тот же, что в медиаките: браузер исполнил маячок и
+// прошёл проверку сигналами. Отчёт просмотров заявок и колонка «просмотров»
+// вкладки «на доске» считают только таких — иначе число накручивают ползунки
+// с браузерными User-Agent без JavaScript.
+import { LIVE_JOIN } from './visit-stats';
 // IndexNow: очередь адресов на переиндексацию (см. src/indexnow.ts)
 import { listingPaths, queueListingChange, queuePaths } from './indexnow';
 
@@ -542,7 +547,7 @@ export async function listAdminBoard(env: Env, limit = 200, q?: string, odd = fa
          AND departure_date IS NOT NULL AND departure_date > date('now', '+90 days')
        ORDER BY departure_date DESC LIMIT ?`
     ).bind(limit).all();
-    return ((res.results ?? []) as unknown as Array<Record<string, unknown>>).map(mapRow);
+    return withHumanViews(env, ((res.results ?? []) as unknown as Array<Record<string, unknown>>).map(mapRow));
   }
   // поиск по контакту: телефон или @username — как записаны, так и «только цифры»
   // (номер в базе может быть с пробелами и дефисами, а ищут обычно слитно)
@@ -563,7 +568,37 @@ export async function listAdminBoard(env: Env, limit = 200, q?: string, odd = fa
      ORDER BY (CASE WHEN pinned_until IS NOT NULL AND pinned_until > datetime('now') THEN 0 ELSE 1 END),
               datetime(COALESCE(published_at, created_at)) DESC LIMIT ?`
   ).bind(...params, limit).all();
-  return ((res.results ?? []) as unknown as Array<Record<string, unknown>>).map(mapRow);
+  return withHumanViews(env, ((res.results ?? []) as unknown as Array<Record<string, unknown>>).map(mapRow));
+}
+
+/**
+ * Просмотры заявок людьми в строках вкладки «на доске» — те же числа, что в
+ * отчёте «Самые просматриваемые» (stat_item_views + LIVE_JOIN). Владелец
+ * сверял отчёт с вкладкой и видел расхождение вдесятеро: сырой счётчик
+ * listings.views крутится только на кликах внутри сайта, а отчёт считает все
+ * живые заходы. Одно число в двух местах убирает вопрос «кто врёт».
+ * Сбой (таблицы статистики ещё нет) — строки остаются как есть.
+ */
+async function withHumanViews(env: Env, rows: Listing[]): Promise<Listing[]> {
+  if (rows.length === 0) return rows;
+  try {
+    const ids = rows.map((r) => r.id);
+    const ph = ids.map(() => '?').join(', ');
+    const res = await env.DB.prepare(
+      `SELECT v.listing_id, COUNT(*) AS n
+         FROM stat_item_views v
+         ${LIVE_JOIN}
+        WHERE v.bot = 0 AND v.own = 0 AND v.listing_id IN (${ph})
+        GROUP BY v.listing_id`
+    ).bind(...ids).all();
+    const n = new Map<string, number>();
+    for (const r of (res.results ?? []) as Array<Record<string, unknown>>) {
+      n.set(String(r.listing_id), Number(r.n ?? 0));
+    }
+    return rows.map((r) => ({ ...r, views: n.get(r.id) ?? 0 }));
+  } catch {
+    return rows;
+  }
 }
 
 /**
@@ -2413,20 +2448,23 @@ export async function listDailyStats(env: Env, limit = 90): Promise<DailyCount[]
 }
 
 /** Самые просматриваемые заявки (живые и архив — не удалённые).
- *  Просмотры считаем честно из stat_item_views: только живые люди (без ботов
- *  и без собственных заходов владельца), 1 человек = 1 просмотр в сутки на
- *  заявку. Учитываются и прямые/поисковые заходы на карточку, и клики внутри
- *  сайта. Сырой счётчик listings.views (крутится на каждом открытии API,
- *  включая ботов) для отчёта больше не используется. */
+ *  Просмотры считаем из stat_item_views и только по живым людям в смысле
+ *  медиакита (LIVE_JOIN): браузер исполнил JS-маячок и прошёл проверку
+ *  сигналами. Без маячка заход не считается человеком: ползунки с браузерными
+ *  User-Agent открывают карточки пачками, и без джойна отчёт показывал «12
+ *  просмотров» у заявки, которую видел один настоящий человек (неделя
+ *  22.11.2026). Боты по User-Agent и собственные заходы владельца исключены
+ *  флагами строки, 1 человек = 1 просмотр в сутки на заявку (PRIMARY KEY).
+ *  Учитываются и прямые/поисковые заходы на карточку, и клики внутри сайта.
+ *  Сырой счётчик listings.views для отчёта не используется. */
 export async function listMostViewed(env: Env, limit = 10): Promise<Listing[]> {
   const cap = Math.min(50, Math.max(1, limit));
   const res = await env.DB.prepare(
     `SELECT l.*, COUNT(*) AS human_views
        FROM stat_item_views v
+       ${LIVE_JOIN}
        JOIN listings l ON l.id = v.listing_id
       WHERE v.bot = 0 AND v.own = 0
-        AND NOT EXISTS (SELECT 1 FROM stat_js_flags f
-                         WHERE f.day = v.day AND f.vid = v.vid AND f.score >= 3)
         AND l.status IN ('published', 'expired') AND (l.hidden IS NULL OR l.hidden != 1)
       GROUP BY v.listing_id
       ORDER BY human_views DESC, datetime(COALESCE(l.published_at, l.created_at)) DESC

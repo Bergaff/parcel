@@ -22,8 +22,8 @@ vi.mock('../src/og', () => ({
 }));
 
 import type { Env } from '../src/types';
-import { trackItemView } from '../src/visit-stats';
-import { listMostViewed } from '../src/store';
+import { pruneVisitStats, trackItemView } from '../src/visit-stats';
+import { listAdminBoard, listMostViewed } from '../src/store';
 import worker from '../src/index';
 
 interface Call { sql: string; params: unknown[] }
@@ -127,6 +127,9 @@ describe('listMostViewed — отчёт из stat_item_views', () => {
     const q = calls.find((c) => /FROM stat_item_views/.test(c.sql))!;
     expect(q.sql).toMatch(/JOIN listings l ON l\.id = v\.listing_id/);
     expect(q.sql).toMatch(/v\.bot = 0 AND v\.own = 0/);
+    // человек = браузер исполнил маячок (та же методика, что в медиаките):
+    // ползунки с браузерными User-Agent без JavaScript в отчёт не попадают
+    expect(q.sql).toMatch(/JOIN stat_js j ON j\.day = v\.day AND j\.vid = v\.vid/);
     // браузерные автоматы (headless, исполняющий JS-маячок) — не люди
     expect(q.sql).toContain('stat_js_flags');
     expect(q.sql).toMatch(/GROUP BY v\.listing_id/);
@@ -211,5 +214,70 @@ describe('воркер пишет просмотр заявки на обоих 
     await Promise.all(pending);
     delete (globalThis as Record<string, unknown>).caches;
     expect(itemInserts(calls)).toHaveLength(0);
+  });
+});
+
+/* --------- вкладка «на доске»: то же число, что в отчёте (v0.4.75) --------- */
+
+describe('listAdminBoard: колонка просмотров — люди из отчёта, а не сырой счётчик', () => {
+  function boardEnv(human: number | null | 'throw') {
+    const calls: Call[] = [];
+    const make = (sql: string) => {
+      const call: Call = { sql, params: [] };
+      calls.push(call);
+      const stmt = {
+        bind(...params: unknown[]) { call.params = params; return stmt; },
+        async all() {
+          if (/PRAGMA table_info/.test(sql)) return { results: [] };
+          if (/SELECT v\.listing_id, COUNT\(\*\) AS n/.test(sql)) {
+            if (human === 'throw') throw new Error('статистики ещё нет');
+            return { results: human == null ? [] : [{ listing_id: ROW.id, n: human }] };
+          }
+          if (/SELECT \* FROM listings/.test(sql)) return { results: [{ ...ROW, views: 99 }] };
+          return { results: [] };
+        },
+        async first() { return null; },
+        async run() { return { meta: { changes: 1 } }; },
+      };
+      return stmt;
+    };
+    const env = {
+      DB: { prepare: make, batch: async (s: Array<{ run: () => Promise<unknown> }>) => Promise.all(s.map((x) => x.run())) },
+      KV: { get: async () => null, put: async () => undefined, delete: async () => undefined },
+      ASSETS: { fetch: async () => new Response(SHELL, { status: 200 }) },
+      SITE_URL: 'https://pop-utka.app',
+    } as unknown as Env;
+    return { env, calls };
+  }
+
+  it('строка доски получает человеческие просмотры из stat_item_views', async () => {
+    const { env, calls } = boardEnv(7);
+    const rows = await listAdminBoard(env, 200);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.views, 'сырое 99 заменено честным числом людей').toBe(7);
+    const q = calls.find((c) => /SELECT v\.listing_id, COUNT\(\*\) AS n/.test(c.sql))!;
+    expect(q.sql).toContain('JOIN stat_js j');
+    expect(q.params).toEqual([ROW.id]);
+  });
+
+  it('заявку никто не открывал — ноль, а не сырой счётчик', async () => {
+    const { env } = boardEnv(null);
+    expect((await listAdminBoard(env, 200))[0]!.views).toBe(0);
+  });
+
+  it('таблицы статистики ещё нет — строки не ломаются, счётчик как есть', async () => {
+    const { env } = boardEnv('throw');
+    expect((await listAdminBoard(env, 200))[0]!.views).toBe(99);
+  });
+});
+
+describe('чистка: метки маячка живут столько, сколько просмотры заявок', () => {
+  it('stat_js — 400 дней (отчёт джойнит за всё время), stat_js_ym — 90', async () => {
+    const { env, calls } = recEnv();
+    await pruneVisitStats(env);
+    const js = calls.find((c) => /DELETE FROM stat_js WHERE/.test(c.sql))!;
+    expect(js.sql).toContain('-400 days');
+    const ym = calls.find((c) => /DELETE FROM stat_js_ym/.test(c.sql))!;
+    expect(ym.sql).toContain('-90 days');
   });
 });
