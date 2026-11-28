@@ -840,6 +840,7 @@ function bindForm() {
       if (!res.ok) throw new Error(typeof data.error === 'string' ? data.error : 'Не прошло. Проверьте поля.');
       const dupeId = data.duplicate && data.item && data.item.id ? data.item.id : null;
       toast(data.message || 'Ушло на проверку.');
+      metrikaGoal('form_submit');
       e.target.reset();
       const done = $('#form-done');
       if (data.notify && data.notify.url) {
@@ -3409,6 +3410,20 @@ function bindAdmin() {
    соврать: при пустой или переполненной ленте (лимит 250 записей) молчим. */
 let metrikaReported = false;
 
+/* Цели Метрики (v0.4.76): Директ наконец видит конверсии, а не только клики.
+   Тип цели в интерфейсе Метрики — «JavaScript-событие», идентификаторы должны
+   совпадать с этими: contact_open — клик по телеграму/телефону заявки,
+   form_submit — форма сайта закончилась созданием заявки. Свои клики владельца
+   (кука poputka_own=1 из /mediakit) цель не поднимают: его проверки иначе
+   загрязняли бы CPA кампании. Нет счётчика (заблокирован, админка, медиакит) —
+   молча пропускаем: цель не важнее самого действия. */
+function metrikaGoal(name) {
+  try {
+    if (document.cookie.indexOf('poputka_own=1') !== -1) return;
+    if (typeof window.ym === 'function') window.ym(114285172, 'reachGoal', name); // id = src/metrika.ts
+  } catch { /* цель не важнее клика */ }
+}
+
 function reportMetrikaLoad(final) {
   if (metrikaReported) return;
   let entries;
@@ -3464,6 +3479,17 @@ async function init() {
   // окончательная — через 12 с, когда медленный мобильный точно догрузился
   setTimeout(() => reportMetrikaLoad(false), 3000);
   setTimeout(() => reportMetrikaLoad(true), 12000);
+
+  // Цель «открыл контакт»: делегат переживает перерисовки карточек. Канал
+  // t.me/parcel_info — не контакт заявителя, его клики цель не поднимают.
+  document.addEventListener('click', (e) => {
+    const t = e.target;
+    const a = t && t.closest ? t.closest('a[href]') : null;
+    if (!a) return;
+    const href = a.getAttribute('href') || '';
+    if (href === 'https://t.me/parcel_info') return;
+    if (href.indexOf('https://t.me/') === 0 || href.indexOf('tel:') === 0) metrikaGoal('contact_open');
+  }, true);
 
   setToday();
   bindBoard();

@@ -1785,3 +1785,59 @@ describe('здоровье страницы', () => {
     expect(pageErrors).toEqual([]);
   });
 });
+
+/* ---------------- Метрика: цели-события (v0.4.76) ---------------- */
+
+describe('Метрика: цели поднимаются кодом, а не верой', () => {
+  /** Ловушка window.ym: счётчика в jsdom нет, ставим свою. */
+  const ymSpy = () => {
+    const got: unknown[][] = [];
+    (win as unknown as { ym: (...a: unknown[]) => void }).ym = (...a: unknown[]) => { got.push(a); };
+    return got;
+  };
+  const contactLink = () =>
+    win.document.querySelector('#item-detail a[href^="https://t.me/"]') as HTMLAnchorElement | null;
+
+  it('клик по контакту заявки поднимает цель contact_open', async () => {
+    const got = ymSpy();
+    await goto(`/item/${ID}`, 250);
+    const link = contactLink();
+    expect(link, 'кнопка «написать @ivan_waw» в карточке').not.toBeNull();
+    link!.click();
+    expect(got).toEqual([[114285172, 'reachGoal', 'contact_open']]);
+    await goto('/');
+  });
+
+  it('клик по каналу — не контакт заявителя: цель молчит', async () => {
+    const got = ymSpy();
+    await goto('/');
+    const channel = win.document.querySelector('a[href="https://t.me/parcel_info"]') as HTMLAnchorElement | null;
+    expect(channel, 'ссылка на канал в оболочке').not.toBeNull();
+    channel!.click();
+    expect(got).toEqual([]);
+  });
+
+  it('свои клики владельца цель не поднимают: кука из медиакита', async () => {
+    const got = ymSpy();
+    win.document.cookie = 'poputka_own=1; path=/';
+    await goto(`/item/${ID}`, 250);
+    contactLink()!.click();
+    expect(got, 'владелец проверяет контакты сам — CPA кампании не загрязняется').toEqual([]);
+    win.document.cookie = 'poputka_own=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/';
+    await goto('/');
+  });
+
+  it('форма сайта закончилась заявкой — цель form_submit', async () => {
+    const got = ymSpy();
+    await goto('/new');
+    const form = byId('form');
+    (form.querySelector('[name="fromCity"]') as HTMLInputElement).value = 'Брест';
+    (form.querySelector('[name="toCity"]') as HTMLInputElement).value = 'Варшава';
+    (form.querySelector('[name="description"]') as HTMLTextAreaElement).value = 'везу посылку до пяти кг';
+    (form.querySelector('[name="telegram"]') as HTMLInputElement).value = '@driver77';
+    form.dispatchEvent(new win.Event('submit', { bubbles: true, cancelable: true }));
+    await settle(120);
+    expect(got).toEqual([[114285172, 'reachGoal', 'form_submit']]);
+    await goto('/');
+  });
+});
