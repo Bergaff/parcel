@@ -178,6 +178,23 @@ describe('разбор аргумента /здесь', () => {
   it('город с дефисом не режется пополам', () => {
     expect(parseForumRouteLabel('Ивано-Франковск-Киев')).toEqual({ pair: 'ивано-франковск|киев' });
   });
+
+  it('один город с дефисом — город-хаб, а не пара половинок', () => {
+    // статистика комнат за 30 дней: «Йошкар-ола → Москва» 23 и «Москва →
+    // Йошкар-ола» 20, «Москва → Сан-паулу» 12 — всё в «прочее». Комнату под
+    // такой город раньше было не завести: дефис резал название пополам, бот
+    // отвечал «Готово», а правило «йошкар|ола» не совпадало ни с чем.
+    expect(parseForumRouteLabel('Йошкар-Ола')).toEqual({ city: 'йошкар-ола' });
+    expect(parseForumRouteLabel('Сан-Паулу')).toEqual({ city: 'сан-паулу' });
+    expect(parseForumRouteLabel('Ростов-на-Дону')).toEqual({ city: 'ростов-на-дону' });
+    expect(parseForumRouteLabel('Комсомольск-на-Амуре')).toEqual({ city: 'комсомольск-на-амуре' });
+    expect(parseForumRouteLabel('Рава-Русская')).toEqual({ city: 'рава-русская' }); // пункт пропуска
+    expect(parseForumRouteLabel('йошкар-ола')).toEqual({ city: 'йошкар-ола' });   // регистр не важен
+    // два города через дефис — по-прежнему пара
+    expect(parseForumRouteLabel('Варшава-Минск')).toEqual({ pair: 'варшава|минск' });
+    expect(parseForumRouteLabel('Брест-Тересполь')).toEqual({ pair: 'брест|тересполь' });
+    expect(parseForumRouteLabel('Кукуево-Тридевятое')).toEqual({ pair: 'кукуево|тридевятое' });
+  });
 });
 
 describe('/здесь — настройка комнат', () => {
@@ -224,6 +241,45 @@ describe('/здесь — настройка комнат', () => {
     const c = JSON.parse(db.settings.get('forum_broadcast') ?? '{}');
     expect(c.pairs['варшава|минск']).toBe(55);
     expect(sent.some((s) => s.text.includes('Готово'))).toBe(true);
+  });
+
+  it('комната города с дефисом: записалась городом и ловит заявку в обе стороны', async () => {
+    await forumMessage('/здесь Йошкар-Ола', 42, 121);
+    const c = JSON.parse(db.settings.get('forum_broadcast') ?? '{}');
+    expect(c.cities['йошкар-ола']).toBe(121);
+    expect(c.pairs).toEqual({}); // пары «йошкар|ола» больше не появляется
+    const rooms = cfg({ cities: c.cities });
+    expect(forumThreadFor(rooms, 'Йошкар-Ола', 'Москва')).toBe(121);
+    expect(forumThreadFor(rooms, 'Москва', 'Йошкар-ола')).toBe(121);
+    expect(forumThreadFor(rooms, 'Чебоксары', 'Москва')).toBe(99); // чужой город — прочее
+  });
+
+  it('города нет в словаре: «Готово» с предупреждением, а не молчаливая пустая комната', async () => {
+    await forumMessage('/здесь Кукуево', 42, 131);
+    const c = JSON.parse(db.settings.get('forum_broadcast') ?? '{}');
+    expect(c.cities['кукуево']).toBe(131);
+    const reply = sent.find((m) => m.threadId === 131 && m.text.includes('Готово'));
+    expect(reply?.text).toContain('«Кукуево»');
+    expect(reply?.text).toContain('нет в словаре');
+    expect(reply?.text).toContain('прочее');
+  });
+
+  it('в паре один город неизвестен: предупреждение называет только его', async () => {
+    await forumMessage('/здесь Кукуево - Минск', 42, 141);
+    const c = JSON.parse(db.settings.get('forum_broadcast') ?? '{}');
+    expect(c.pairs['кукуево|минск']).toBe(141);
+    const reply = sent.find((m) => m.threadId === 141 && m.text.includes('Готово'));
+    expect(reply?.text).toContain('«Кукуево»');
+    expect(reply?.text.includes('«Минск»')).toBe(false);
+  });
+
+  it('известные города: предупреждения нет', async () => {
+    await forumMessage('/здесь Варшава → Минск', 42, 55);
+    await forumMessage('/здесь Сан-Паулу', 42, 151);
+    for (const thread of [55, 151]) {
+      const reply = sent.find((m) => m.threadId === thread && m.text.includes('Готово'));
+      expect(reply?.text.includes('нет в словаре')).toBe(false);
+    }
   });
 
   it('/здесь в личке боту — объяснение вместо молчания', async () => {

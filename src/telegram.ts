@@ -16,7 +16,7 @@ import { aiExtractListing, type AiFields } from './ai';
 import { autoPublishEnabled, doubtNote, doubtsFor } from './auto-publish';
 import { currentPeriod, fmtPeriod, fmtPeriodGen, plural } from './format';
 import { CITY_COUNTRY } from './seo-routes';
-import { FORUM_COUNTRIES, forumCityCount, forumCountryOfCity } from './forum-cities';
+import { FORUM_COUNTRIES, forumCityCount, forumCountryOfCity, forumKnowsCityExact } from './forum-cities';
 import { listMonthStats, refreshStats, statsPostText, type MonthStat } from './stats';
 
 /* ------------------------------------------------------------------ */
@@ -1711,6 +1711,18 @@ export function parseForumRouteLabel(
   if (s.includes('→')) parts = s.split('→');
   else if (s.includes(' - ')) parts = s.split(' - ');
   else if (s.includes('-')) {
+    // «Йошкар-Ола», «Сан-Паулу», «Ростов-на-Дону», «Рава-Русская» — это один
+    // город с дефисом, а не пара. Резать по последнему дефису можно только то,
+    // чего словарь городов не знает: иначе `/здесь Сан-Паулу` запоминал комнату
+    // «сан|паулу», бот отвечал «Готово», а «Москва → Сан-Паулу» уходила в
+    // «прочее». Пара «Ивано-Франковск-Киев» при этом остаётся парой: целиком
+    // такого города в словаре нет.
+    // проверяем дословно (forumKnowsCityExact), а не через normalizeCity:
+    // тот режет «Варшава-Минск» до «Варшава» и превратил бы пару в город-хаб
+    if (forumKnowsCityExact(s)) {
+      const whole = normalizeCity(s);
+      if (whole) return { city: whole.toLowerCase() };
+    }
     const i = s.lastIndexOf('-');
     parts = [s.slice(0, i), s.slice(i + 1)];
   } else {
@@ -1768,6 +1780,22 @@ async function runGuarded(env: Env, msg: TgMessage, fn: () => Promise<void>): Pr
       }
     }
   }
+}
+
+/** Предупреждение для /здесь: какие из городов правила не знает словарь.
+ *  Ключи правил уже нормализованы и в нижнем регистре — для читаемости
+ *  поднимаем первую букву. Пустая строка — все города известны. */
+function unknownCitiesNote(
+  parsed: { pair: string } | { country: string } | { city: string } | { fallback: true }
+): string {
+  const cap = (s: string) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : s);
+  let names: string[] = [];
+  if ('pair' in parsed) names = parsed.pair.split('|');
+  else if ('city' in parsed) names = [parsed.city];
+  else return '';
+  const unknown = names.filter((c) => c && !countryOfCity(c)).map(cap);
+  if (!unknown.length) return '';
+  return `\n⚠️ ${unknown.length === 1 ? `Города «${escapeHtml(unknown[0]!)}»` : `Городов ${unknown.map((u) => `«${escapeHtml(u)}»`).join(', ')}`} нет в словаре — комната поймает только заявки с таким же написанием города. Остальные уйдут в «прочее».`;
 }
 
 /** /здесь в теме форум-группы: запомнить тему за маршрутом (админ). */
@@ -1830,9 +1858,13 @@ async function cmdForumTopic(env: Env, msg: TgMessage, label: string): Promise<v
     cfg.cities[parsed.city] = thread;
     what = `город <b>${escapeHtml(label.trim())}</b> (откуда или куда)`;
   }
+  // Комната, записанная по городам, которых нет в словаре, ловит только
+  // дословно такое же написание в заявке. Молчать об этом — значит оставить
+  // админа с комнатой, которая выглядит настроенной, но почти ничего не ловит.
+  const unknownNote = unknownCitiesNote(parsed);
   await setSetting(env, FORUM_SETTING, JSON.stringify(cfg));
   console.log('форум: комната записана, тема', thread, 'админ', msg.from?.id);
-  await reply(`Готово: ${what} закреплён за этой темой. Новые заявки будут появляться здесь ссылкой с превью.`);
+  await reply(`Готово: ${what} закреплён за этой темой. Новые заявки будут появляться здесь ссылкой с превью.${unknownNote}`);
   // копия админам в личку: даже если сообщение в группу не долетело,
   // результат настройки видно сразу
   for (const adminId of admins(env)) {
