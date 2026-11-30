@@ -411,6 +411,57 @@ describe('словарь стран для комнат', () => {
     expect(forumThreadFor(br, 'Балнеариу-Камбориу', 'Москва')).toBe(43);
   });
 
+  it('города из выгрузки доски 30.11.2026: Сибирь, Приморье, Германия, Иссык-Куль', () => {
+    // свежая доска (1198 заявок, 07.10–30.11.2026): 480 ушли бы в «прочее»,
+    // и 59 из них — только потому, что город не опознан. Числа в комментариях —
+    // сколько раз направление встретилось в той выгрузке.
+    const ru = cfg({ countries: { 'россия|россия': 51 } });
+    expect(forumThreadFor(ru, 'Красноярск', 'Кызыл')).toBe(51);      // 5
+    expect(forumThreadFor(ru, 'Минусинск', 'Красноярск')).toBe(51);  // 3
+    expect(forumThreadFor(ru, 'Аскино', 'Уфа')).toBe(51);            // 2
+    expect(forumThreadFor(ru, 'Москва', 'Канаш')).toBe(51);
+    expect(forumThreadFor(ru, 'Москва', 'Шемурша')).toBe(51);
+    expect(forumThreadFor(ru, 'Находка', 'Славянка')).toBe(51);
+    expect(forumThreadFor(ru, 'Владивосток', 'Кавалерово')).toBe(51);
+    expect(forumThreadFor(ru, 'Кировский', 'Сибирцево')).toBe(51);
+    expect(forumThreadFor(ru, 'Новопавловка', 'Иркутск')).toBe(51);
+    const deRu = cfg({ countries: { 'германия|россия': 52 } });
+    expect(forumThreadFor(deRu, 'Калининград', 'Хайльбронн')).toBe(52); // 2 — удвоенное «н»
+    expect(forumThreadFor(deRu, 'Швайнфурт', 'Калининград')).toBe(52);
+    const dePl = cfg({ countries: { 'германия|польша': 60 } });
+    expect(forumThreadFor(dePl, 'Хоэнхамельн', 'Тересполь')).toBe(60);  // 2
+    const by = cfg({ countries: { 'беларусь|беларусь': 53 } });
+    expect(forumThreadFor(by, 'Минск', 'Осиповичи')).toBe(53);
+    expect(forumThreadFor(by, 'Нарочь', 'Минск')).toBe(53);
+    expect(forumThreadFor(by, 'Логойск', 'Мядель')).toBe(53);
+    const kzIn = cfg({ countries: { 'казахстан|казахстан': 55 } });
+    expect(forumThreadFor(kzIn, 'Щучинск', 'Алматы')).toBe(55);
+    const kzRu = cfg({ countries: { 'казахстан|россия': 54 } });
+    expect(forumThreadFor(kzRu, 'Москва', 'Алма-аты')).toBe(54);   // другое написание Алматы
+    const kg = cfg({ countries: { 'киргизия|киргизия': 56 } });
+    expect(forumThreadFor(kg, 'Бостери', 'Бишкек')).toBe(56);      // 2
+    const br = cfg({ countries: { 'бразилия|россия': 57 } });
+    expect(forumThreadFor(br, 'Флориполис', 'Москва')).toBe(57);   // 3 — третье написание города
+    expect(forumThreadFor(br, 'Сантос', 'Москва')).toBe(57);
+    expect(forumThreadFor(br, 'Фос-ду-Игуасу', 'Москва')).toBe(57);
+    const plBy = cfg({ countries: { 'беларусь|польша': 58 } });
+    expect(forumThreadFor(plBy, 'Труймясто', 'Минск')).toBe(58);   // агломерация Гданьск—Сопот—Гдыня
+    const fi = cfg({ countries: { 'россия|финляндия': 59 } });
+    expect(forumThreadFor(fi, 'Мурманск', 'Йенсуу')).toBe(59);     // «Йоэнсуу» без «о»
+  });
+
+  it('политика и мусор остаются в «прочее» — решение владельца от 30.11.2026', () => {
+    const ru = cfg({ countries: { 'россия|россия': 51 } });
+    expect(forumThreadFor(ru, 'Бахчисарай', 'Краснодар')).toBe(99); // Крым не добавлен
+    expect(forumThreadFor(ru, 'Симферополь', 'Грозный')).toBe(99);
+    const any = cfg({ countries: { 'украина|чехия': 61, 'грузия|россия': 62, 'монголия|россия': 63 } });
+    expect(forumThreadFor(any, 'Донецк', 'Прага')).toBe(99);   // Донецк/Луганск не добавлены
+    expect(forumThreadFor(any, 'Сочи', 'Гудаута')).toBe(99);   // Абхазия не добавлена
+    expect(forumThreadFor(any, 'Улан-батор', 'Улан-Удэ')).toBe(99); // экзотика с одной заявкой
+    expect(forumThreadFor(any, 'Подмосковье', 'Минск')).toBe(99);   // регион вместо города
+    expect(forumThreadFor(any, 'Аллегро', 'Минск')).toBe(99);       // мусор («Аллегро» — поезд)
+  });
+
   it('приоритеты правил не поехали', () => {
     // Дубай теперь знает страну (ОАЭ), но город-хаб важнее, пока комнаты
     // «ОАЭ ↔ Россия» нет
