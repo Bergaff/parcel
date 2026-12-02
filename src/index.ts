@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import type { Env, ListingInput, ListingType } from './types';
 import { normalizeCity, parseRecurring } from './parser';
 import { renderListingsCsv } from './listing-csv';
-import { addReport, archiveExpired, autoPublishStats, clearRejected, countPending, createListing, createListingSafe, deleteListing, deleteListings, deleteMatchRun, deleteSetting, findDuplicate, listForDuplicateSweep, ensureChatLinksTable, findRelated, getChatLinks, getSetting, isAdminOrigin, isHiddenRequestInput, lastAiRunAt, lastSerpCheckAt, listAiRuns, listDailyStats, listCarryStats, carryCategoryBoard, listMostViewed, listTopUsernames, listRejected, listSerpHistory, listSerpQueries, isPersonOrigin, listPending, loadStatsSnapshots, pruneDuplicatePending, pruneMatchRuns, pruneRejected, pruneStalePending, archiveFarDepartures, publicListing, relatedListings, getCounts, getListingById, getMatchRun, listAdminBoard, listAllForExport, countFarDepartures, listForMatching, listMatchRuns, listListings, listSourceChats, resetForumStats, saveMatchRun, scrubContactUsernames, setListingPin, setSetting, updateListing, updateListingStatus, upsertChatLink } from './store';
+import { addReport, archiveExpired, autoPublishStats, clearRejected, countPending, createListing, createListingSafe, deleteListing, deleteListings, deleteMatchRun, deleteSetting, findDuplicate, listForDuplicateSweep, ensureChatLinksTable, findRelated, getChatLinks, getSetting, isAdminOrigin, isHiddenRequestInput, lastAiRunAt, lastSerpCheckAt, listAiRuns, listDailyStats, listCarryStats, carryCategoryBoard, itemViewWindows, listMostViewed, listTopUsernames, listRejected, listSerpHistory, listSerpQueries, isPersonOrigin, listPending, loadStatsSnapshots, pruneDuplicatePending, pruneMatchRuns, pruneRejected, pruneStalePending, archiveFarDepartures, publicListing, relatedListings, getCounts, getListingById, getMatchRun, listAdminBoard, listAllForExport, countFarDepartures, listForMatching, listMatchRuns, listListings, listSourceChats, resetForumStats, saveMatchRun, scrubContactUsernames, setListingPin, setSetting, updateListing, updateListingStatus, upsertChatLink } from './store';
 import { holdReasons } from './auto-publish';
 import type { SerpCheck } from './store';
 import { runAiVisibilityCheck, runSerpCheck, siteDomain } from './seo-watch';
@@ -1394,6 +1394,51 @@ app.get('/api/admin/match', async (c) => {
  * Снимки месяцев + готовый текст поста на каждый месяц.
  * Тексты считаем сразу для всех: админка переключает месяцы без лишних запросов.
  */
+/** Строка отчёта «Самые просматриваемые»: заявка + просмотры за окна и всего. */
+interface ViewedRow {
+  id: string; fromCity: string; toCity: string;
+  /** живых просмотров за всё время (метки живут 400 дней) */
+  views: number;
+  today: number; yesterday: number; week: number;
+  status: string; departureDate: string | null; createdAt: string; path: string;
+}
+
+/** Топ «за всё время» и окно «сегодня / вчера / 7 дней» — одна таблица.
+ *  Горячее за неделю идёт сверху, даже если за всё время оно не в топе:
+ *  иначе объявление, которое сегодня смотрят все, в отчёте не появлялось. */
+export function mergeViewed(
+  allTime: Array<{ id: string; fromCity: string; toCity: string; views: number; status: string; departureDate?: string | null; createdAt: string }>,
+  windows: Awaited<ReturnType<typeof itemViewWindows>> | null
+): ViewedRow[] {
+  const byId = new Map<string, ViewedRow>();
+  for (const l of allTime) {
+    byId.set(l.id, {
+      id: l.id, fromCity: l.fromCity, toCity: l.toCity, views: l.views,
+      today: 0, yesterday: 0, week: 0,
+      status: l.status, departureDate: l.departureDate ?? null, createdAt: l.createdAt,
+      path: `/item/${l.id}`,
+    });
+  }
+  for (const r of windows?.rows ?? []) {
+    const cur = byId.get(r.id);
+    if (cur) {
+      cur.today = r.today; cur.yesterday = r.yesterday; cur.week = r.week;
+      // «всего» из окна свежее: оно считается тем же джойном, что и топ
+      if (r.total > 0) cur.views = r.total;
+    } else {
+      byId.set(r.id, {
+        id: r.id, fromCity: r.fromCity, toCity: r.toCity, views: r.total,
+        today: r.today, yesterday: r.yesterday, week: r.week,
+        status: r.status, departureDate: r.departureDate ?? null, createdAt: r.createdAt,
+        path: `/item/${r.id}`,
+      });
+    }
+  }
+  return [...byId.values()]
+    .sort((a, b) => (b.week - a.week) || (b.views - a.views))
+    .slice(0, 15);
+}
+
 async function statsPayload(env: Env, origin: string) {
   const months = await listMonthStats(env);
   const snapshots = await loadStatsSnapshots(env);
@@ -1409,6 +1454,10 @@ async function statsPayload(env: Env, origin: string) {
   // поток заявок (пришло/одобрено/отклонено) и самые просматриваемые
   const days = (await listDailyStats(env, 90)).slice().reverse(); // старые → новые
   const topViewed = await listMostViewed(env, 10).catch(() => []);
+  // сколько объявлений посмотрели сегодня / вчера / за 7 дней — тот же блок
+  // «Самые просматриваемые»: владелец спросил «какие и сколько объявлений
+  // посмотрели сегодня/вчера/неделю» (30.11.2026)
+  const viewWindows = await itemViewWindows(env, 12).catch(() => null);
   const topUsernames = await listTopUsernames(env, 20).catch(() => ({ rows: [], withContact: 0 }));
   // «что передают» — категории по словам в описаниях (тексты для рекламы и SEO)
   const carry = await listCarryStats(env).catch(() => null);
@@ -1422,16 +1471,15 @@ async function statsPayload(env: Env, origin: string) {
       weeks: aggregateDaily(days, 'week'),
       months: aggregateDaily(days, 'month'),
     },
-    topViewed: topViewed.map((l) => ({
-      id: l.id,
-      fromCity: l.fromCity,
-      toCity: l.toCity,
-      views: l.views,
-      status: l.status,
-      departureDate: l.departureDate,
-      createdAt: l.createdAt,
-      path: `/item/${l.id}`,
-    })),
+    topViewed: mergeViewed(topViewed, viewWindows),
+    viewWindows: viewWindows ? {
+      todayDay: viewWindows.todayDay,
+      yesterdayDay: viewWindows.yesterdayDay,
+      sinceDay: viewWindows.sinceDay,
+      today: viewWindows.today,
+      yesterday: viewWindows.yesterday,
+      week: viewWindows.week,
+    } : null,
     topUsernames,
     carry,
   };

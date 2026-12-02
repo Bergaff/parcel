@@ -459,6 +459,10 @@ button { font-family: inherit; }
 .foot-links { display: flex; flex-direction: column; gap: 6px; font-size: 13px; align-items: flex-end; }
 .foot-links a { color: var(--muted); }
 .foot-links a:hover { color: var(--accent); }
+.foot-more { display: flex; flex-direction: column; align-items: flex-start; gap: 7px; margin: 18px 0 0; font-size: 14px; }
+.foot-more b { font-size: 12px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.foot-more a { color: var(--accent); text-decoration-thickness: 1px; }
+.foot-more a:hover { text-decoration-thickness: 2px; }
 .foot-meta { font-size: 12.5px; color: var(--muted); margin: 14px 0 0; }
 
 /* ---------- toast ---------- */
@@ -792,6 +796,7 @@ button { font-family: inherit; }
 .flow-legend { display: flex; gap: 14px; margin: 0 0 2px; font-size: 13px; color: var(--ink-soft); }
 .flow-leg-offer { color: #47571f; }
 .flow-leg-request { color: #a43a10; }
+.flow-leg-median { color: #a43a10; opacity: .8; }
 /* Блок «Автоодобрение»: счётчики по дням и признаки задержки */
 .stats-autopub .admin-contact { margin: 0 0 10px; }
 .stats-autopub .admin-card-actions { margin: 0 0 4px; }

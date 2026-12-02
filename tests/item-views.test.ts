@@ -23,8 +23,9 @@ vi.mock('../src/og', () => ({
 
 import type { Env } from '../src/types';
 import { pruneVisitStats, trackItemView } from '../src/visit-stats';
-import { listAdminBoard, listMostViewed } from '../src/store';
-import worker from '../src/index';
+import { itemViewWindows, listAdminBoard, listMostViewed } from '../src/store';
+import { mskDayIso } from '../src/util';
+import worker, { mergeViewed } from '../src/index';
 
 interface Call { sql: string; params: unknown[] }
 
@@ -279,5 +280,171 @@ describe('чистка: метки маячка живут столько, ск�
     expect(js.sql).toContain('-400 days');
     const ym = calls.find((c) => /DELETE FROM stat_js_ym/.test(c.sql))!;
     expect(ym.sql).toContain('-90 days');
+  });
+});
+
+describe('itemViewWindows — сколько объявлений посмотрели сегодня / вчера / за 7 дней', () => {
+  /** Подделка D1: три запроса функции отвечают своими строками. */
+  function winEnv(days: unknown[], week: unknown[], rows: unknown[]) {
+    const calls: Call[] = [];
+    const make = (sql: string) => {
+      const call: Call = { sql, params: [] };
+      calls.push(call);
+      const stmt = {
+        bind(...params: unknown[]) { call.params = params; return stmt; },
+        async all() {
+          if (/GROUP BY day ORDER BY day/.test(sql)) return { results: days };
+          if (/COUNT\(\*\) AS views, COUNT\(DISTINCT v\.listing_id\) AS listings/.test(sql)) return { results: week };
+          return { results: rows };
+        },
+        async first() { return null; },
+        async run() { return { meta: { changes: 0 } }; },
+      };
+      return stmt;
+    };
+    const env = { DB: { prepare: make } } as unknown as Env;
+    return { env, calls };
+  }
+
+  const DAY_ROWS = [
+    { id: 'aaa', from_city: 'Минск', to_city: 'Варшава', status: 'published', departure_date: '2030-05-20', created_at: '2026-10-01T08:00:00.000Z', today: 4, yesterday: 7, week: 21, total: 142 },
+    { id: 'bbb', from_city: 'Брест', to_city: 'Тересполь', status: 'expired', departure_date: null, created_at: '2026-10-02T08:00:00.000Z', today: 0, yesterday: 1, week: 3, total: 8 },
+  ];
+
+  it('сутки — по Минску (МСК), а не по UTC-дню хранения', async () => {
+    const { env, calls } = winEnv([], [], []);
+    const now = Date.now();
+    const w = await itemViewWindows(env, 12);
+    // stat_item_views.day пишется по UTC: окно берётся из ts со сдвигом +3
+    for (const c of calls) {
+      expect(c.sql).toContain("date(v.ts, '+3 hours')");
+      expect(c.sql).toMatch(/v\.bot = 0 AND v\.own = 0/);
+    }
+    expect(w.todayDay).toBe(mskDayIso(now));
+    expect(w.yesterdayDay).toBe(mskDayIso(now - 86400000));
+    expect(w.sinceDay).toBe(mskDayIso(now - 6 * 86400000));
+    // колонки «сегодня» и «вчера» в строках — те же МСК-сутки, а не v.day
+    const rowQ = calls.find((c) => /GROUP BY l\.id/.test(c.sql))!;
+    for (const col of ['today', 'yesterday']) {
+      expect(rowQ.sql, `колонка ${col} по МСК`).toMatch(
+        new RegExp(`CASE WHEN date\\(v\\.ts, '\\+3 hours'\\) = \\? THEN 1 ELSE 0 END\\), 0\\) AS ${col}`)
+      );
+    }
+    expect(rowQ.sql.split("date(v.ts, '+3 hours')").length - 1, 'сдвигов МСК в запросе строк').toBe(3);
+  });
+
+  it('люди — в смысле медиакита (LIVE_JOIN), без скрытых и удалённых заявок', async () => {
+    const { env, calls } = winEnv([], [], []);
+    await itemViewWindows(env, 12);
+    for (const c of calls) {
+      expect(c.sql).toMatch(/JOIN stat_js j ON j\.day = v\.day AND j\.vid = v\.vid/);
+      expect(c.sql).toContain('stat_js_flags');
+    }
+    const rows = calls.find((c) => /GROUP BY l\.id/.test(c.sql))!;
+    expect(rows.sql).toMatch(/l\.status IN \('published', 'expired'\)/);
+    expect(rows.sql).toMatch(/l\.hidden IS NULL OR l\.hidden != 1/);
+    // «всего за время» считается тем же джойном, но по своему алиасу
+    expect(rows.sql).toMatch(/FROM stat_item_views v2 JOIN stat_js j ON j\.day = v2\.day/);
+  });
+
+  it('окна дня: сегодня и вчера выделены из семи суток, параметры — границы окна', async () => {
+    const { env, calls } = winEnv([], [], []);
+    const w = await itemViewWindows(env, 12);
+    const rows = calls.find((c) => /GROUP BY l\.id/.test(c.sql))!;
+    expect(rows.params).toEqual([w.todayDay, w.yesterdayDay, w.sinceDay, 12]);
+    expect(rows.sql).toMatch(/ORDER BY week DESC, today DESC, total DESC/);
+  });
+
+  it('строки и сутки разбираются в числа: просмотры, объявления, окно по дням', async () => {
+    const now = Date.now();
+    const today = mskDayIso(now);
+    const yesterday = mskDayIso(now - 86400000);
+    const { env } = winEnv(
+      [
+        { day: yesterday, views: 7, listings: 3 },
+        { day: today, views: 4, listings: 2 },
+      ],
+      [{ views: 24, listings: 5 }],
+      DAY_ROWS
+    );
+    const w = await itemViewWindows(env, 12);
+    expect(w.today).toEqual({ day: today, views: 4, listings: 2 });
+    expect(w.yesterday).toEqual({ day: yesterday, views: 7, listings: 3 });
+    expect(w.week).toEqual({ views: 24, listings: 5 });
+    // сутки окна идут старые → новые, как поток заявок в админке
+    expect(w.days.map((d) => d.day)).toEqual([yesterday, today]);
+    expect(w.rows).toHaveLength(2);
+    expect(w.rows[0]).toEqual({
+      id: 'aaa', fromCity: 'Минск', toCity: 'Варшава', status: 'published',
+      departureDate: '2030-05-20', createdAt: '2026-10-01T08:00:00.000Z',
+      today: 4, yesterday: 7, week: 21, total: 142,
+    });
+    expect(w.rows[1]!.departureDate).toBeNull();
+  });
+
+  it('за сегодня живых просмотров не было — today null, а не «нет данных»', async () => {
+    const now = Date.now();
+    const { env } = winEnv([{ day: mskDayIso(now - 86400000), views: 7, listings: 3 }], [], []);
+    const w = await itemViewWindows(env, 12);
+    expect(w.today).toBeNull();
+    expect(w.yesterday!.views).toBe(7);
+    expect(w.rows).toEqual([]);
+  });
+
+  it('лимит зажат: 200 строк не отдаём, 0 не просим', async () => {
+    const { env, calls } = winEnv([], [], []);
+    await itemViewWindows(env, 200);
+    const rowQ = calls.find((c) => /GROUP BY l\.id/.test(c.sql))!;
+    expect(rowQ.params[3]).toBe(50);
+    calls.length = 0;
+    await itemViewWindows(env, 0);
+    expect(calls.find((c) => /GROUP BY l\.id/.test(c.sql))!.params[3]).toBe(1);
+  });
+});
+
+describe('mergeViewed — топ «за всё время» и окно «сегодня / вчера / 7 дней» в одной таблице', () => {
+  const all = (id: string, views: number) => ({
+    id, fromCity: 'Минск', toCity: 'Варшава', views, status: 'published',
+    departureDate: null, createdAt: '2026-10-01T08:00:00.000Z',
+  });
+  const win = (id: string, over: Record<string, number> = {}) => ({
+    id, fromCity: 'Брест', toCity: 'Тересполь', status: 'published', departureDate: null,
+    createdAt: '2026-10-02T08:00:00.000Z', today: 0, yesterday: 0, week: 0, total: 0, ...over,
+  });
+
+  it('сверху — кого смотрят на этой неделе, даже если за всё время он не в топе', () => {
+    const rows = mergeViewed(
+      [all('old-hit', 400), all('quiet', 5)],
+      { rows: [win('old-hit', { week: 1 }), win('fresh', { week: 9, today: 3, total: 9 })] } as never
+    );
+    expect(rows.map((r) => r.id)).toEqual(['fresh', 'old-hit', 'quiet']);
+    expect(rows[0]!.week).toBe(9);
+    expect(rows[0]!.today).toBe(3);
+    expect(rows[0]!.path).toBe('/item/fresh');
+    // заявка из топа «за всё время» не потерялась, её окна подставились
+    expect(rows[1]!.views).toBe(400);
+    expect(rows[1]!.week).toBe(1);
+  });
+
+  it('«всего» из окна свежее топа: одинаковый джойн, одно число', () => {
+    const rows = mergeViewed([all('x', 12)], { rows: [win('x', { week: 2, total: 15 })] } as never);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.views).toBe(15);
+    expect(rows[0]!.week).toBe(2);
+  });
+
+  it('нулевое «всего» из окна не затирает топ (иначе число обнулилось бы)', () => {
+    const rows = mergeViewed([all('x', 12)], { rows: [win('x', { week: 2, total: 0 })] } as never);
+    expect(rows[0]!.views).toBe(12);
+  });
+
+  it('окна не приехали (сервер старше сборки) — топ как есть, нули в колонках', () => {
+    const rows = mergeViewed([all('x', 12), all('y', 3)], null);
+    expect(rows.map((r) => [r.id, r.views, r.week])).toEqual([['x', 12, 0], ['y', 3, 0]]);
+  });
+
+  it('таблица не резиновая: больше 15 строк не отдаём', () => {
+    const many = Array.from({ length: 20 }, (_, i) => all(`id-${i}`, 100 - i));
+    expect(mergeViewed(many, null)).toHaveLength(15);
   });
 });

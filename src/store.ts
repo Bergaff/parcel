@@ -2474,6 +2474,129 @@ export async function listMostViewed(env: Env, limit = 10): Promise<Listing[]> {
     .map((r) => ({ ...mapRow(r), views: Number(r.human_views ?? 0) }));
 }
 
+/* ----- просмотры карточек за сегодня / вчера / 7 дней (блок «Самые
+   просматриваемые» в админке) ------------------------------------------- */
+
+/** Итог одних суток в окне «сегодня / вчера / 7 дней». */
+export interface ItemViewDayTotal {
+  /** сутки по МСК (YYYY-MM-DD) — как весь поток заявок в админке */
+  day: string;
+  /** живых просмотров: 1 человек = 1 просмотр заявки в сутки */
+  views: number;
+  /** сколько разных объявлений посмотрели за эти сутки */
+  listings: number;
+}
+
+/** Объявление в окне: сегодня, вчера, за 7 дней и всего за всё время. */
+export interface ItemViewWindowRow {
+  id: string;
+  fromCity: string;
+  toCity: string;
+  status: string;
+  departureDate: string | null;
+  createdAt: string;
+  today: number;
+  yesterday: number;
+  week: number;
+  total: number;
+}
+
+export interface ItemViewWindows {
+  /** границы окна по МСК — подписи в админке должны совпадать с цифрами */
+  todayDay: string;
+  yesterdayDay: string;
+  sinceDay: string;
+  /** null, если за сутки живых просмотров не было */
+  today: ItemViewDayTotal | null;
+  yesterday: ItemViewDayTotal | null;
+  /** за 7 дней: `listings` — разные объявления (не сумма по дням) */
+  week: { views: number; listings: number };
+  /** сутки окна, старые сверху — для строчки «по дням» */
+  days: ItemViewDayTotal[];
+  rows: ItemViewWindowRow[];
+}
+
+/**
+ * Какие объявления и сколько раз посмотрели сегодня, вчера и за 7 дней.
+ *
+ * Сутки — по МСК (+3), как поток заявок в админке: stat_item_views.day
+ * пишется по UTC, поэтому день здесь берётся из ts строки, иначе «сегодня»
+ * обнулялось бы в три часа ночи по Минску и не совпадало с соседними
+ * отчётами. Люди — в смысле медиакита (LIVE_JOIN: маячок исполнен, проверка
+ * сигналами пройдена), без роботов по User-Agent и без собственных заходов
+ * владельца; 1 человек = 1 просмотр заявки в сутки (PRIMARY KEY строки).
+ * В hidden-заявки и удалённые не смотрим — как и отчёт «за всё время».
+ */
+export async function itemViewWindows(env: Env, limit = 12): Promise<ItemViewWindows> {
+  const cap = Math.min(50, Math.max(1, limit));
+  const now = Date.now();
+  const todayDay = mskDayIso(now);
+  const yesterdayDay = mskDayIso(now - 86400000);
+  const sinceDay = mskDayIso(now - 6 * 86400000);
+  // тот же джойн «живых» для подзапроса «всего за время» — под другим алиасом
+  const liveAll = LIVE_JOIN.split('v.').join('v2.');
+  const [dayRes, weekRes, rowRes] = await Promise.all([
+    env.DB.prepare(
+      `SELECT date(v.ts, '+3 hours') AS day, COUNT(*) AS views,
+              COUNT(DISTINCT v.listing_id) AS listings
+         FROM stat_item_views v
+         ${LIVE_JOIN}
+        WHERE v.bot = 0 AND v.own = 0 AND date(v.ts, '+3 hours') >= ?
+        GROUP BY day ORDER BY day`
+    ).bind(sinceDay).all(),
+    env.DB.prepare(
+      `SELECT COUNT(*) AS views, COUNT(DISTINCT v.listing_id) AS listings
+         FROM stat_item_views v
+         ${LIVE_JOIN}
+        WHERE v.bot = 0 AND v.own = 0 AND date(v.ts, '+3 hours') >= ?`
+    ).bind(sinceDay).all(),
+    env.DB.prepare(
+      `SELECT l.id, l.from_city, l.to_city, l.status, l.departure_date, l.created_at,
+              COALESCE(SUM(CASE WHEN date(v.ts, '+3 hours') = ? THEN 1 ELSE 0 END), 0) AS today,
+              COALESCE(SUM(CASE WHEN date(v.ts, '+3 hours') = ? THEN 1 ELSE 0 END), 0) AS yesterday,
+              COUNT(*) AS week,
+              (SELECT COUNT(*) FROM stat_item_views v2 ${liveAll}
+                WHERE v2.listing_id = l.id AND v2.bot = 0 AND v2.own = 0) AS total
+         FROM stat_item_views v
+         ${LIVE_JOIN}
+         JOIN listings l ON l.id = v.listing_id
+        WHERE v.bot = 0 AND v.own = 0 AND date(v.ts, '+3 hours') >= ?
+          AND l.status IN ('published', 'expired') AND (l.hidden IS NULL OR l.hidden != 1)
+        GROUP BY l.id
+        ORDER BY week DESC, today DESC, total DESC
+        LIMIT ?`
+    ).bind(todayDay, yesterdayDay, sinceDay, cap).all(),
+  ]);
+  const pick = (res: unknown): Array<Record<string, unknown>> =>
+    ((res as { results?: unknown }).results ?? []) as Array<Record<string, unknown>>;
+  const days = pick(dayRes).map((r) => ({
+    day: String(r.day), views: Number(r.views ?? 0), listings: Number(r.listings ?? 0),
+  }));
+  const weekRow = pick(weekRes)[0] ?? {};
+  const rows = pick(rowRes).map((r) => ({
+    id: String(r.id),
+    fromCity: String(r.from_city ?? ''),
+    toCity: String(r.to_city ?? ''),
+    status: String(r.status ?? ''),
+    departureDate: r.departure_date ? String(r.departure_date) : null,
+    createdAt: String(r.created_at ?? ''),
+    today: Number(r.today ?? 0),
+    yesterday: Number(r.yesterday ?? 0),
+    week: Number(r.week ?? 0),
+    total: Number(r.total ?? 0),
+  }));
+  return {
+    todayDay,
+    yesterdayDay,
+    sinceDay,
+    today: days.find((d) => d.day === todayDay) ?? null,
+    yesterday: days.find((d) => d.day === yesterdayDay) ?? null,
+    week: { views: Number(weekRow.views ?? 0), listings: Number(weekRow.listings ?? 0) },
+    days,
+    rows,
+  };
+}
+
 /** Один юзернейм в отчёте «кто чаще всего мелькает в заявках». */
 export interface UsernameStat {
   /** как сохранён в заявке — с @ («@ivan») */

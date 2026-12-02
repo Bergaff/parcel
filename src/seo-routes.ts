@@ -552,7 +552,12 @@ ${opts.body}
       <b>Города:</b>
       ${FOOT_CITIES.map((c) => `<a href="/gorod/${citySlug(c)}">${escapeHtml(c)}</a>`).join('\n      ')}
       <a href="/gorod">все города →</a>
+    </nav>
+    <nav class="foot-more" aria-label="Итоги и телеграм">
+      <b>Куда смотреть дальше:</b>
       <a href="/itogi">итоги месяца →</a>
+      <a href="https://t.me/parcel_info" target="_blank" rel="noopener">telegram-канал →</a>
+      <a href="/telegram">попутки в телеграм →</a>
     </nav>
     <nav class="foot-routes" aria-label="Что передают">
       <b>Что передают:</b>

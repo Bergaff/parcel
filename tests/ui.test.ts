@@ -75,6 +75,8 @@ const server = {
   autoStatsGets: 0,                 // сколько раз вкладка «итоги» спросила счётчики автоодобрения
   autoStatsQuery: '',               // с каким окном (days) спросили
   autoStatsOver: null as Loose | null, // подменить сводку (пустые счётчики, сбой)
+  statsDays: null as Loose[] | null, // подменить ряд суток потока (медиана недели)
+  statsNoWindows: false,             // ответ без viewWindows (сервер старше сборки)
   matchPairs: [
     {
       score: 80, reasons: ['маршрут', 'даты рядом'],
@@ -320,7 +322,7 @@ function makeFetch(calls: string[]) {
             post: 'текст поста',
             updatedAt: '2026-09-22 10:00:00',
             flow: {
-              days: [
+              days: server.statsDays ?? [
                 { day: '2026-09-21', arrived: 5, approved: 3, rejected: 1, offers: 3, requests: 2 },
                 { day: '2026-09-22', arrived: 2, approved: 2, rejected: 0, offers: 1, requests: 1 },
               ],
@@ -328,8 +330,15 @@ function makeFetch(calls: string[]) {
               months: [{ key: '2026-09', label: '2026-09', arrived: 7, approved: 5, rejected: 1, offers: 4, requests: 3 }],
             },
             topViewed: [
-              { id: ID, fromCity: 'Варшава', toCity: 'Минск', views: 42, status: 'published', departureDate: '2030-05-20', createdAt: '2026-09-10T08:00:00.000Z', path: `/item/${ID}` },
+              { id: ID, fromCity: 'Варшава', toCity: 'Минск', views: 42, today: 4, yesterday: 7, week: 21, status: 'published', departureDate: '2030-05-20', createdAt: '2026-09-10T08:00:00.000Z', path: `/item/${ID}` },
             ],
+            // «какие и сколько объявлений посмотрели сегодня/вчера/за неделю»
+            viewWindows: server.statsNoWindows ? null : {
+              todayDay: '2026-09-22', yesterdayDay: '2026-09-21', sinceDay: '2026-09-16',
+              today: { day: '2026-09-22', views: 4, listings: 2 },
+              yesterday: { day: '2026-09-21', views: 7, listings: 3 },
+              week: { views: 21, listings: 5 },
+            },
             topUsernames: {
               rows: [
                 { username: '@ivan', total: 7, offers: 5, requests: 2, lastAt: '2026-09-20 12:00:00' },
@@ -1545,6 +1554,18 @@ describe('админка', () => {
     expect(chart, 'SVG-график').not.toBeNull();
     expect(chart!.querySelectorAll('rect').length).toBeGreaterThanOrEqual(4); // 3+2 столбика
     expect(flow.querySelector('.flow-legend')!.textContent).toContain('нужно передать');
+    // медиана последних 7 дней: 5 (3+2) и 2 (1+1) → 3,5; пунктир и подпись
+    const medianLine = chart!.querySelector('line.flow-median');
+    expect(medianLine, 'пунктирная линия медианы').not.toBeNull();
+    expect(medianLine!.getAttribute('stroke-dasharray'), 'именно пунктир').toBeTruthy();
+    expect(chart!.querySelector('.flow-median-label')!.textContent).toBe('медиана недели: 3,5');
+    expect(flow.textContent).toContain('Медиана последних 7 дней: 3,5 заявки в день');
+    expect(flow.textContent).toContain('столбец выше линии означает день объёмнее этой недели');
+    expect(flow.querySelector('.flow-legend')!.textContent).toContain('медиана недели');
+    // линия не выше максимума столбцов и не ниже нуля — иначе она врёт про уровень
+    const y = Number(medianLine!.getAttribute('y1')!);
+    expect(y).toBeGreaterThan(0);
+    expect(y).toBeLessThan(132); // chartH = 150 - 18
 
     // переключение на месяцы
     (Array.from(flow.querySelectorAll('button')).find((b) => b.textContent === 'по месяцам') as HTMLElement).click();
@@ -1552,6 +1573,8 @@ describe('админка', () => {
     const flow2 = win.document.querySelector('.stats-flow') as HTMLElement;
     expect(flow2.querySelectorAll('tbody tr')).toHaveLength(1);
     expect(flow2.textContent).toContain('сентябрь 2026');
+    // у месячного столбца другой масштаб: медианы суток на нём быть не должно
+    expect(flow2.querySelector('line.flow-median'), 'медиана только в режиме «по дням»').toBeNull();
 
     // самые просматриваемые — ссылка на карточку
     const viewed = win.document.querySelector('.stats-viewed') as HTMLElement;
@@ -1559,6 +1582,18 @@ describe('админка', () => {
     const link = viewed.querySelector('tbody a') as HTMLAnchorElement;
     expect(link.getAttribute('href')).toBe(`/item/${ID}`);
     expect(viewed.textContent).toContain('42');
+    // итоги суток: сколько просмотров и сколько разных объявлений
+    expect(viewed.textContent).toContain('Сегодня (22 сен): просмотров 4, объявлений 2');
+    expect(viewed.textContent).toContain('вчера (21 сен): просмотров 7, объявлений 3');
+    expect(viewed.textContent).toContain('за 7 дней (с 16 сен): просмотров 21, объявлений 5');
+    // колонки окна по каждому объявлению
+    const heads = Array.from(viewed.querySelectorAll('thead th')).map((th) => th.textContent);
+    expect(heads).toEqual(['заявка', 'сегодня', 'вчера', '7 дней', 'всего', 'выезд', 'статус']);
+    const cells = Array.from(viewed.querySelectorAll('tbody td')).map((td) => td.textContent);
+    expect(cells.slice(0, 4)).toEqual(['4', '7', '21', '42']);
+    expect(viewed.textContent).toContain('один человек засчитывается один раз в сутки на объявление');
+    expect(viewed.textContent).toContain('В отчёте сутки минские');
+    expect(viewed.textContent).toContain('Сверху — те, кого смотрят на этой неделе');
 
     // отчёт по юзернеймам — кто чаще всего мелькает в заявках
     const unames = win.document.querySelector('.stats-usernames') as HTMLElement;
@@ -1580,6 +1615,74 @@ describe('админка', () => {
     expect(win.document.querySelector('.stats-post')).not.toBeNull();
 
     // возвращаем вкладку «заявки»
+    byId('admin-tab-pending').click();
+    await settle(100);
+  });
+
+  it('вкладка «итоги»: медиана недели — по последним 7 дням, а не по всему окну', async () => {
+    const day = (d: string, offers: number, requests: number) => ({
+      day: d, arrived: offers + requests, approved: offers, rejected: 0, offers, requests,
+    });
+    // окно отчёта — 90 суток, уровень — только последняя неделя: три старых
+    // тяжёлых дня в медиану попасть не должны, иначе линия врала бы про «сейчас»
+    server.statsDays = [
+      day('2026-09-10', 1, 0), day('2026-09-11', 0, 1), day('2026-09-12', 1, 0),
+      day('2026-09-13', 1, 1), day('2026-09-14', 2, 2), day('2026-09-15', 3, 3),
+      day('2026-09-16', 4, 4), day('2026-09-17', 5, 5), day('2026-09-18', 6, 6),
+      day('2026-09-19', 7, 7),
+    ];
+    byId('admin-tab-stats').click();
+    await settle(120);
+    // предыдущий тест оставил режим «по месяцам» — возвращаем сутки
+    const flow0 = win.document.querySelector('.stats-flow') as HTMLElement;
+    (Array.from(flow0.querySelectorAll('button')).find((b) => b.textContent === 'по дням') as HTMLElement).click();
+    await settle(100);
+    const flow = win.document.querySelector('.stats-flow') as HTMLElement;
+    // последние семь суток: 2, 4, 6, 8, 10, 12, 14 → медиана 8.
+    // Первые три (по единице) в окно не входят: по всему ряду было бы 5,
+    // по первым семи — 2; оба значения означали бы «уровень не этой недели»
+    expect(flow.querySelector('.flow-median-label')!.textContent).toBe('медиана недели: 8');
+    expect(flow.textContent).toContain('Медиана последних 7 дней: 8 заявок в день');
+    // линия внутри поля графика: выше самого низкого столбца, ниже самого высокого
+    const y = Number(flow.querySelector('line.flow-median')!.getAttribute('y1')!);
+    expect(y).toBeGreaterThan(0);
+    expect(y).toBeLessThan(132); // chartH = 150 - 18
+    expect(flow.querySelectorAll('tbody tr')).toHaveLength(10);
+    server.statsDays = null;
+    byId('admin-tab-pending').click();
+    await settle(100);
+  });
+
+  it('вкладка «итоги»: неделя без заявок — пунктира нет и подписи о нём тоже', async () => {
+    const zero = (d: string) => ({ day: d, arrived: 0, approved: 0, rejected: 0, offers: 0, requests: 0 });
+    server.statsDays = ['2026-09-20', '2026-09-21', '2026-09-22'].map(zero);
+    byId('admin-tab-stats').click();
+    await settle(120);
+    const flow0 = win.document.querySelector('.stats-flow') as HTMLElement;
+    (Array.from(flow0.querySelectorAll('button')).find((b) => b.textContent === 'по дням') as HTMLElement).click();
+    await settle(100);
+    const flow = win.document.querySelector('.stats-flow') as HTMLElement;
+    // нулевой уровень рисовать нечего: линия на нуле ничего не означает
+    expect(flow.querySelector('line.flow-median'), 'линии медианы нет').toBeNull();
+    expect(flow.textContent).not.toContain('Медиана последних 7 дней');
+    expect(flow.textContent).not.toContain('медиана недели');
+    server.statsDays = null;
+    byId('admin-tab-pending').click();
+    await settle(100);
+  });
+
+  it('вкладка «итоги»: нет окна суток в ответе — колонки «сегодня/вчера» не врём нулями', async () => {
+    server.statsNoWindows = true;
+    byId('admin-tab-stats').click();
+    await settle(120);
+    const viewed = win.document.querySelector('.stats-viewed') as HTMLElement;
+    expect(viewed, 'блок просмотров').not.toBeNull();
+    expect(viewed.querySelector('tbody a')!.getAttribute('href')).toBe(`/item/${ID}`);
+    expect(Array.from(viewed.querySelectorAll('thead th')).map((th) => th.textContent))
+      .toEqual(['заявка', 'просмотров', 'выезд', 'статус']);
+    expect(Array.from(viewed.querySelectorAll('tbody td')).map((td) => td.textContent)[0]).toBe('42');
+    expect(viewed.textContent).not.toContain('Сегодня (');
+    server.statsNoWindows = false;
     byId('admin-tab-pending').click();
     await settle(100);
   });

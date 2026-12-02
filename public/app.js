@@ -2339,13 +2339,29 @@ function flowLabel(row, unit) {
   return fmtDate(row.day);
 }
 
+/* Медиана и её подпись: уровень последних семи суток дневного ряда, с которым
+   сравниваются столбцы — видно, растёт объём заявок или падает (просьба
+   владельца 30.11.2026: «медиана считается по последней неделе»). */
+function medianOf(values) {
+  const list = values.filter((v) => typeof v === 'number' && isFinite(v)).sort((a, b) => a - b);
+  if (!list.length) return null;
+  const mid = Math.floor(list.length / 2);
+  return list.length % 2 ? list[mid] : (list[mid - 1] + list[mid]) / 2;
+}
+
+function fmtMedian(v) {
+  return Number.isInteger(v) ? String(v) : String(v).replace('.', ',');
+}
+
 /* График потока: столбики «везут» (оливковый) поверх «нужно передать»
-   (терракотовый). SVG без библиотек — лёгкий и печатный. */
-function flowChart(rows, unit) {
+   (терракотовый), пунктиром — медиана последних семи дней. SVG без библиотек
+   — лёгкий и печатный. */
+function flowChart(rows, unit, median) {
   const data = rows.slice(0, 40);
   if (data.length === 0) return null;
   const W = 720, H = 150, pad = 4, labelH = 18, chartH = H - labelH;
-  const max = Math.max(1, ...data.map((r) => (r.offers || 0) + (r.requests || 0)));
+  const level = typeof median === 'number' && median > 0 && unit === 'day' ? median : null;
+  const max = Math.max(1, level || 0, ...data.map((r) => (r.offers || 0) + (r.requests || 0)));
   const step = W / data.length;
   const bar = Math.max(3, Math.min(28, step - 3));
   let bars = '';
@@ -2369,11 +2385,23 @@ function flowChart(rows, unit) {
     const d = unit === 'month' ? r.key.slice(5) : String(r.key || r.day).slice(8);
     labels += `<text x="${(i * step + step / 2).toFixed(1)}" y="${H - 4}" font-size="10" text-anchor="middle" fill="#6f675a">${d}</text>`;
   });
+  // пунктир медианы — только в режиме «по дням»: у недельного и месячного
+  // столбца другой масштаб, сравнивать его с медианой суток было бы враньём
+  let medianLine = '';
+  if (level != null) {
+    const y = chartH - (level / max) * chartH;
+    const ty = y < 14 ? y + 11 : y - 3;
+    medianLine = `<line class="flow-median" x1="0" y1="${y.toFixed(1)}" x2="${W}" y2="${y.toFixed(1)}"` +
+      ` stroke="#a43a10" stroke-width="1" stroke-dasharray="5 4" opacity="0.85">` +
+      `<title>медиана последних 7 дней: ${fmtMedian(level)} заявок в день</title></line>` +
+      `<text class="flow-median-label" x="${W - 4}" y="${ty.toFixed(1)}" font-size="10" text-anchor="end" fill="#a43a10">` +
+      `медиана недели: ${fmtMedian(level)}</text>`;
+  }
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
   svg.setAttribute('class', 'flow-chart');
   svg.setAttribute('preserveAspectRatio', 'none');
-  svg.innerHTML = bars + labels;
+  svg.innerHTML = bars + labels + medianLine;
   return svg;
 }
 
@@ -2471,6 +2499,12 @@ function autoPubBox(d) {
 function flowBox(flow) {
   if (!flow) return null;
   const unit = statsFlowUnit;
+  // дни в payload идут «старые → новые», поэтому последние семь — хвост ряда
+  const daily = Array.isArray(flow.days) ? flow.days : [];
+  // медиана той же величины, что и высота столбца: везут + нужно передать.
+  // Неделя без заявок (0) уровнем не рисуется: линия на нуле ничего не значит
+  const medianRaw = medianOf(daily.slice(-7).map((r) => (r.offers || 0) + (r.requests || 0)));
+  const median = medianRaw != null && medianRaw > 0 ? medianRaw : null;
   const rows = unit === 'day' ? (flow.days || []) : (unit === 'week' ? (flow.weeks || []) : (flow.months || []));
   const totals = rows.reduce((a, r) => ({
     arrived: a.arrived + (r.arrived || 0),
@@ -2501,40 +2535,64 @@ function flowBox(flow) {
     el('h3', { class: 'match-history-head', text: 'Поток заявок: пришло, одобрено, отклонено' }),
     el('p', {
       class: 'admin-contact',
-      text: `Всего за период: пришло ${totals.arrived} (везут ${totals.offers} · передать ${totals.requests}), одобрено ${totals.approved}, отклонено ${totals.rejected}. Считается по дате подачи заявки; историю cron фиксирует снимком по дням.`,
+      text: `Всего за период: пришло ${totals.arrived} (везут ${totals.offers} · передать ${totals.requests}), одобрено ${totals.approved}, отклонено ${totals.rejected}. Считается по дате подачи заявки; историю cron фиксирует снимком по дням.` +
+        (median != null ? ` Медиана последних 7 дней: ${fmtMedian(median)} ${plural(Math.round(median), 'заявка', 'заявки', 'заявок')} в день — пунктир на графике «по дням»: столбец выше линии означает день объёмнее этой недели, ниже — меньше.` : ''),
     }),
     el('p', { class: 'flow-legend' }, [
       el('span', { class: 'flow-leg flow-leg-offer', text: '■ везут' }),
       el('span', { class: 'flow-leg flow-leg-request', text: '■ нужно передать' }),
+      median != null ? el('span', { class: 'flow-leg flow-leg-median', text: '┄ медиана недели' }) : null,
     ]),
     el('div', { class: 'admin-card-actions' }, [
       seg('day', 'по дням'), seg('week', 'по неделям'), seg('month', 'по месяцам'),
     ]),
-    rows.length ? flowChart(rows, unit) : null,
+    rows.length ? flowChart(rows, unit, median) : null,
     rows.length ? table : el('p', { class: 'empty-note', text: 'Данных пока нет — счётчики начнут накапливаться с первым прогоном (кнопка «пересчитать» или ночной cron).' }),
   ].filter(Boolean));
 }
 
-function viewedBox(topViewed) {
+function viewedBox(topViewed, viewWindows) {
   const items = Array.isArray(topViewed) ? topViewed : [];
-  if (!items.length) return null;
+  const w = viewWindows || null;
+  if (!items.length && !w) return null;
+  const num = (v) => Number(v || 0);
+  // «просмотров N, объявлений M» — без склонений, чтобы подписи не врали
+  const win = (label, d, day) => `${label}${day ? ` (${fmtDate(day)})` : ''}: просмотров ${num(d && d.views)}, объявлений ${num(d && d.listings)}`;
+  const summary = w ? el('p', {
+    class: 'admin-contact',
+    text: `${win('Сегодня', w.today, w.todayDay)} · ${win('вчера', w.yesterday, w.yesterdayDay)} · ` +
+      `за 7 дней (с ${fmtDate(w.sinceDay)}): просмотров ${num(w.week && w.week.views)}, объявлений ${num(w.week && w.week.listings)}.`,
+  }) : null;
+  // Если окна суток в ответе нет (сервер старше этой сборки), колонки
+  // «сегодня / вчера / 7 дней» не рисуем вовсе: нули в них читались бы как
+  // «никто не смотрел», а это неправда — их просто никто не посчитал.
+  const head = w
+    ? ['заявка', 'сегодня', 'вчера', '7 дней', 'всего', 'выезд', 'статус']
+    : ['заявка', 'просмотров', 'выезд', 'статус'];
+  const counts = (l) => (w ? [num(l.today), num(l.yesterday), num(l.week), num(l.views)] : [num(l.views)]);
+  const table = items.length ? el('table', { class: 'stats-table stats-table-wide' }, [
+    el('thead', {}, [el('tr', {}, head.map((t) => el('th', { text: t })))]),
+    el('tbody', {}, items.map((l) => el('tr', {}, [
+      el('th', { scope: 'row' }, [el('a', { href: l.path, target: '_blank', rel: 'noopener', text: `${l.fromCity} → ${l.toCity}` })]),
+      ...counts(l).map((n) => el('td', { class: 'mono', text: String(n) })),
+      el('td', { class: 'mono', text: l.departureDate ? fmtDate(l.departureDate) : '—' }),
+      el('td', { text: l.status === 'expired' ? 'архив' : 'на доске' }),
+    ]))),
+  ]) : el('p', {
+    class: 'empty-note',
+    text: w
+      ? 'За последние 7 дней живых просмотров карточек не было — таблица появится с первым заходом.'
+      : 'Живых просмотров карточек пока нет.',
+  });
   return el('section', { class: 'admin-card stats-viewed' }, [
     el('h3', { class: 'match-history-head', text: 'Самые просматриваемые' }),
-    el('table', { class: 'stats-table stats-table-wide' }, [
-      el('thead', {}, [el('tr', {}, [
-        el('th', { text: 'заявка' }), el('th', { text: 'просмотров' }),
-        el('th', { text: 'выезд' }), el('th', { text: 'статус' }),
-      ])]),
-      el('tbody', {}, items.map((l) => el('tr', {}, [
-        el('th', { scope: 'row' }, [el('a', { href: l.path, target: '_blank', rel: 'noopener', text: `${l.fromCity} → ${l.toCity}` })]),
-        el('td', { class: 'mono', text: String(l.views ?? 0) }),
-        el('td', { class: 'mono', text: l.departureDate ? fmtDate(l.departureDate) : '—' }),
-        el('td', { text: l.status === 'expired' ? 'архив' : 'на доске' }),
-      ]))),
-    ]),
+    summary,
+    table,
     el('p', {
       class: 'form-note',
-      text: 'Уникальные люди: без ботов и без ваших собственных заходов, 1 человек = 1 просмотр в сутки. Считаются и прямые заходы (поиск, ссылки из Telegram), и клики по доске. Живые и архивные заявки; удалённые из подсчёта выпадают.',
+      text: 'Уникальные люди: без ботов и без ваших собственных заходов, один человек засчитывается один раз в сутки на объявление. Считаются и прямые заходы (поиск, ссылки из Telegram), и клики по доске. Живые и архивные заявки; удалённые и скрытые из подсчёта выпадают.' + (w
+        ? ' В отчёте сутки минские (МСК), как в потоке заявок выше; сама отметка хранится по UTC-дню, поэтому заход у границы полночи может попасть в соседние сутки. «Сегодня», «вчера» и «7 дней» — просмотры карточки за эти окна, «всего» — за всё время (метки живут 400 дней). Сверху — те, кого смотрят на этой неделе, даже если за всё время они не в топе.'
+        : ''),
     }),
   ]);
 }
@@ -2675,7 +2733,7 @@ async function renderAdminStats() {
   // поток заявок и просмотры показываем всегда — даже если опубликованных
   // объявлений ещё нет (например, всё отклонили)
   const flow = flowBox(data.flow);
-  const viewed = viewedBox(data.topViewed);
+  const viewed = viewedBox(data.topViewed, data.viewWindows);
   const usernames = usernamesBox(data.topUsernames);
   const carry = carryBox(data.carry);
   if (months.length === 0) {
