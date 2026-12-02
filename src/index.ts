@@ -1457,7 +1457,16 @@ async function statsPayload(env: Env, origin: string) {
   // сколько объявлений посмотрели сегодня / вчера / за 7 дней — тот же блок
   // «Самые просматриваемые»: владелец спросил «какие и сколько объявлений
   // посмотрели сегодня/вчера/неделю» (30.11.2026)
-  const viewWindows = await itemViewWindows(env, 12).catch(() => null);
+  let viewWindows: Awaited<ReturnType<typeof itemViewWindows>> | null = null;
+  let viewWindowsError = '';
+  try {
+    viewWindows = await itemViewWindows(env, 12);
+  } catch (e) {
+    // Причину наружу, а не в .catch(() => null): в v0.4.80 запрос падал
+    // («ambiguous column name: day»), ошибка глоталась, и владелец видел
+    // прежнюю таблицу без окон — понять, что что-то сломалось, было нельзя.
+    viewWindowsError = String(e instanceof Error ? e.message : e).slice(0, 200);
+  }
   const topUsernames = await listTopUsernames(env, 20).catch(() => ({ rows: [], withContact: 0 }));
   // «что передают» — категории по словам в описаниях (тексты для рекламы и SEO)
   const carry = await listCarryStats(env).catch(() => null);
@@ -1480,6 +1489,7 @@ async function statsPayload(env: Env, origin: string) {
       yesterday: viewWindows.yesterday,
       week: viewWindows.week,
     } : null,
+    viewWindowsError: viewWindowsError || null,
     topUsernames,
     carry,
   };

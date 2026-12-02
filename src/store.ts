@@ -2525,7 +2525,10 @@ export interface ItemViewWindows {
  * отчётами. Люди — в смысле медиакита (LIVE_JOIN: маячок исполнен, проверка
  * сигналами пройдена), без роботов по User-Agent и без собственных заходов
  * владельца; 1 человек = 1 просмотр заявки в сутки (PRIMARY KEY строки).
- * В hidden-заявки и удалённые не смотрим — как и отчёт «за всё время».
+ * В hidden-заявки и удалённые не смотрим — как и отчёт «за всё время»: все
+ * три запроса (сутки, итоги недели, строки по объявлениям) джойнят listings с
+ * одним и тем же фильтром, иначе «просмотров сегодня» и таблица ниже были бы
+ * про разные объявления.
  */
 export async function itemViewWindows(env: Env, limit = 12): Promise<ItemViewWindows> {
   const cap = Math.min(50, Math.max(1, limit));
@@ -2537,18 +2540,25 @@ export async function itemViewWindows(env: Env, limit = 12): Promise<ItemViewWin
   const liveAll = LIVE_JOIN.split('v.').join('v2.');
   const [dayRes, weekRes, rowRes] = await Promise.all([
     env.DB.prepare(
-      `SELECT date(v.ts, '+3 hours') AS day, COUNT(*) AS views,
+      // псевдоним msk_day, а не day: в запросе два стола с колонкой day
+      // (stat_item_views и stat_js из LIVE_JOIN), и голое `GROUP BY day`
+      // SQLite отклоняет как ambiguous column name — отчёт молча пустел
+      `SELECT date(v.ts, '+3 hours') AS msk_day, COUNT(*) AS views,
               COUNT(DISTINCT v.listing_id) AS listings
          FROM stat_item_views v
          ${LIVE_JOIN}
+         JOIN listings l ON l.id = v.listing_id
         WHERE v.bot = 0 AND v.own = 0 AND date(v.ts, '+3 hours') >= ?
-        GROUP BY day ORDER BY day`
+          AND l.status IN ('published', 'expired') AND (l.hidden IS NULL OR l.hidden != 1)
+        GROUP BY msk_day ORDER BY msk_day`
     ).bind(sinceDay).all(),
     env.DB.prepare(
       `SELECT COUNT(*) AS views, COUNT(DISTINCT v.listing_id) AS listings
          FROM stat_item_views v
          ${LIVE_JOIN}
-        WHERE v.bot = 0 AND v.own = 0 AND date(v.ts, '+3 hours') >= ?`
+         JOIN listings l ON l.id = v.listing_id
+        WHERE v.bot = 0 AND v.own = 0 AND date(v.ts, '+3 hours') >= ?
+          AND l.status IN ('published', 'expired') AND (l.hidden IS NULL OR l.hidden != 1)`
     ).bind(sinceDay).all(),
     env.DB.prepare(
       `SELECT l.id, l.from_city, l.to_city, l.status, l.departure_date, l.created_at,
@@ -2570,7 +2580,7 @@ export async function itemViewWindows(env: Env, limit = 12): Promise<ItemViewWin
   const pick = (res: unknown): Array<Record<string, unknown>> =>
     ((res as { results?: unknown }).results ?? []) as Array<Record<string, unknown>>;
   const days = pick(dayRes).map((r) => ({
-    day: String(r.day), views: Number(r.views ?? 0), listings: Number(r.listings ?? 0),
+    day: String(r.msk_day), views: Number(r.views ?? 0), listings: Number(r.listings ?? 0),
   }));
   const weekRow = pick(weekRes)[0] ?? {};
   const rows = pick(rowRes).map((r) => ({

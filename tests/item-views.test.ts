@@ -293,7 +293,7 @@ describe('itemViewWindows — сколько объявлений посмотр
       const stmt = {
         bind(...params: unknown[]) { call.params = params; return stmt; },
         async all() {
-          if (/GROUP BY day ORDER BY day/.test(sql)) return { results: days };
+          if (/GROUP BY msk_day ORDER BY msk_day/.test(sql)) return { results: days };
           if (/COUNT\(\*\) AS views, COUNT\(DISTINCT v\.listing_id\) AS listings/.test(sql)) return { results: week };
           return { results: rows };
         },
@@ -339,6 +339,9 @@ describe('itemViewWindows — сколько объявлений посмотр
     for (const c of calls) {
       expect(c.sql).toMatch(/JOIN stat_js j ON j\.day = v\.day AND j\.vid = v\.vid/);
       expect(c.sql).toContain('stat_js_flags');
+      // сутки, итоги недели и строки — про один и тот же набор объявлений
+      expect(c.sql, 'фильтр заявок во всех трёх запросах').toMatch(/l\.status IN \('published', 'expired'\)/);
+      expect(c.sql).toMatch(/l\.hidden IS NULL OR l\.hidden != 1/);
     }
     const rows = calls.find((c) => /GROUP BY l\.id/.test(c.sql))!;
     expect(rows.sql).toMatch(/l\.status IN \('published', 'expired'\)/);
@@ -353,6 +356,11 @@ describe('itemViewWindows — сколько объявлений посмотр
     const rows = calls.find((c) => /GROUP BY l\.id/.test(c.sql))!;
     expect(rows.params).toEqual([w.todayDay, w.yesterdayDay, w.sinceDay, 12]);
     expect(rows.sql).toMatch(/ORDER BY week DESC, today DESC, total DESC/);
+    // в запросе два стола с колонкой day (stat_item_views и stat_js из
+    // LIVE_JOIN): голое `GROUP BY day` SQLite отклоняет как ambiguous column
+    const dayQ = calls.find((c) => /GROUP BY msk_day/.test(c.sql))!;
+    expect(dayQ.sql).not.toMatch(/GROUP BY day/);
+    expect(dayQ.sql).not.toMatch(/ORDER BY day/);
   });
 
   it('строки и сутки разбираются в числа: просмотры, объявления, окно по дням', async () => {
@@ -361,8 +369,8 @@ describe('itemViewWindows — сколько объявлений посмотр
     const yesterday = mskDayIso(now - 86400000);
     const { env } = winEnv(
       [
-        { day: yesterday, views: 7, listings: 3 },
-        { day: today, views: 4, listings: 2 },
+        { msk_day: yesterday, views: 7, listings: 3 },
+        { msk_day: today, views: 4, listings: 2 },
       ],
       [{ views: 24, listings: 5 }],
       DAY_ROWS
@@ -384,7 +392,7 @@ describe('itemViewWindows — сколько объявлений посмотр
 
   it('за сегодня живых просмотров не было — today null, а не «нет данных»', async () => {
     const now = Date.now();
-    const { env } = winEnv([{ day: mskDayIso(now - 86400000), views: 7, listings: 3 }], [], []);
+    const { env } = winEnv([{ msk_day: mskDayIso(now - 86400000), views: 7, listings: 3 }], [], []);
     const w = await itemViewWindows(env, 12);
     expect(w.today).toBeNull();
     expect(w.yesterday!.views).toBe(7);
@@ -446,5 +454,155 @@ describe('mergeViewed — топ «за всё время» и окно «сег
   it('таблица не резиновая: больше 15 строк не отдаём', () => {
     const many = Array.from({ length: 20 }, (_, i) => all(`id-${i}`, 100 - i));
     expect(mergeViewed(many, null)).toHaveLength(15);
+  });
+});
+
+/* ---- тот же отчёт на настоящем SQLite ----
+ * Фейковая D1 выше запоминает SQL, но не исполняет его, поэтому `GROUP BY day`
+ * при двух столах с колонкой day (stat_item_views и stat_js из LIVE_JOIN)
+ * уехал в прод как «ambiguous column name: day»: itemViewWindows падал,
+ * `.catch(() => null)` причину глотал, и блок «Самые просматриваемые» молча
+ * показывал прежнюю таблицу без окон (v0.4.80–0.4.81). Здесь SQL исполняется.
+ * node:sqlite есть в Node 22.5+; на более старом Node блок пропускается, а
+ * форму запросов держат проверки выше. */
+type SqliteDb = {
+  exec(sql: string): void;
+  prepare(sql: string): {
+    all(...p: unknown[]): Array<Record<string, unknown>>;
+    get(...p: unknown[]): Record<string, unknown> | undefined;
+    run(...p: unknown[]): void;
+  };
+};
+/* Через process.getBuiltinModule, а не import: vite не резолвит динамический
+   import('node:sqlite'), а статический уронил бы весь файл на Node < 22.5. */
+const Sqlite = (typeof (process as { getBuiltinModule?: (id: string) => unknown }).getBuiltinModule === 'function'
+  ? ((process as unknown as { getBuiltinModule: (id: string) => unknown }).getBuiltinModule('node:sqlite') as
+      { DatabaseSync?: new (p: string) => SqliteDb } | undefined)
+  : undefined)?.DatabaseSync ?? null;
+
+/** Схема — дословно как в ensureStatTables (src/visit-stats.ts). */
+const SQLITE_SCHEMA = `
+CREATE TABLE stat_js (day TEXT NOT NULL, vid TEXT NOT NULL, PRIMARY KEY (day, vid));
+CREATE TABLE stat_js_flags (day TEXT NOT NULL, vid TEXT NOT NULL, score INTEGER NOT NULL DEFAULT 0,
+  flags TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL, PRIMARY KEY (day, vid));
+CREATE TABLE stat_item_views (day TEXT NOT NULL, listing_id TEXT NOT NULL, vid TEXT NOT NULL,
+  bot INTEGER NOT NULL DEFAULT 0, own INTEGER NOT NULL DEFAULT 0, ts TEXT NOT NULL,
+  PRIMARY KEY (day, listing_id, vid));
+CREATE TABLE listings (id TEXT PRIMARY KEY, type TEXT, from_city TEXT, to_city TEXT, stops TEXT,
+  status TEXT, departure_date TEXT, recurring TEXT, weight_kg REAL, price TEXT, description TEXT,
+  phone TEXT, telegram TEXT, source TEXT, created_at TEXT, published_at TEXT, views INTEGER,
+  by_admin INTEGER, hidden INTEGER)`;
+
+function sqliteEnv() {
+  const db = new Sqlite!(':memory:');
+  db.exec(SQLITE_SCHEMA);
+  const make = (sql: string) => {
+    const st = {
+      params: [] as unknown[],
+      bind(...p: unknown[]) { st.params = p; return st; },
+      async all() { return { results: db.prepare(sql).all(...st.params) }; },
+      async first() { return db.prepare(sql).get(...st.params) ?? null; },
+      async run() { db.prepare(sql).run(...st.params); return { meta: { changes: 1 } }; },
+    };
+    return st;
+  };
+  return { db, env: { DB: { prepare: make } } as unknown as Env };
+}
+
+describe.skipIf(!Sqlite)('itemViewWindows на настоящем SQLite (SQL исполняется)', () => {
+  const iso = (daysAgo: number, hour = 12) => {
+    const d = new Date(Date.now() - daysAgo * 86400000);
+    return `${d.toISOString().slice(0, 11)}${String(hour).padStart(2, '0')}:00:00.000Z`;
+  };
+  const utcDay = (daysAgo: number, hour = 12) => iso(daysAgo, hour).slice(0, 10);
+
+  /** Живая, архивная и скрытая заявки; четвёртую «удаляем», не заводя строку. */
+  function fixture() {
+    const { db, env } = sqliteEnv();
+    const listing = db.prepare(
+      `INSERT INTO listings (id, type, from_city, to_city, stops, status, departure_date, description,
+                              source, created_at, published_at, views, by_admin, hidden)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+    );
+    const add = (id: string, from: string, to: string, status: string, hidden: number, daysAgo: number) =>
+      listing.run(id, 'offer', from, to, '[]', status, null, 'еду', 'telegram', iso(daysAgo), iso(daysAgo), 99, 0, hidden);
+    add('live', 'Прага', 'Москва', 'published', 0, 30);
+    add('arch', 'Варшава', 'Брест', 'expired', 0, 20);
+    add('hid', 'Минск', 'Вильнюс', 'published', 1, 10);
+    const js = db.prepare('INSERT INTO stat_js (day, vid) VALUES (?,?)');
+    const view = db.prepare('INSERT INTO stat_item_views (day, listing_id, vid, bot, own, ts) VALUES (?,?,?,?,?,?)');
+    const put = (daysAgo: number, listingId: string, vid: string, over: { bot?: number; own?: number; hour?: number } = {}) => {
+      const hour = over.hour ?? 12;
+      js.run(utcDay(daysAgo, hour), vid);
+      view.run(utcDay(daysAgo, hour), listingId, vid, over.bot ?? 0, over.own ?? 0, iso(daysAgo, hour));
+    };
+    return { db, env, put };
+  }
+
+  it('запросы исполняются без ошибки и считают только живых людей', async () => {
+    const { env, put } = fixture();
+    put(0, 'live', 'a1'); put(0, 'live', 'a2');
+    put(0, 'live', 'bot1', { bot: 1 });   // робот по User-Agent
+    put(0, 'arch', 'own1', { own: 1 });   // собственный заход владельца
+    put(0, 'hid', 'h1');                  // скрытая заявка
+    put(0, 'gone', 'd1');                 // заявку удалили — строки в listings нет
+    const w = await itemViewWindows(env, 12);
+    expect(w.today, 'сегодня: два человека на одну живую заявку').toEqual({ day: w.todayDay, views: 2, listings: 1 });
+    expect(w.rows.map((r) => r.id)).toEqual(['live']);
+    expect(w.rows[0]!.total).toBe(2);
+  });
+
+  it('сутки по МСК: заход в 22:00 UTC попадает в следующий день Минска', async () => {
+    const { env, put } = fixture();
+    put(2, 'live', 'night', { hour: 22 }); // 22:00 UTC = 01:00 МСК суток «вчера»
+    put(2, 'live', 'noon', { hour: 12 });  // 12:00 UTC = 15:00 МСК, сутки «позавчера»
+    const w = await itemViewWindows(env, 12);
+    expect(w.yesterdayDay).toBe(mskDayIso(Date.now() - 86400000));
+    expect(w.yesterday!.views, 'ночной заход уехал во вчерашние сутки МСК').toBe(1);
+    const twoDaysAgo = mskDayIso(Date.now() - 2 * 86400000);
+    expect(w.days.find((d) => d.day === twoDaysAgo)!.views).toBe(1);
+    // сутки окна идут старые → новые, как поток заявок в админке
+    const days = w.days.map((d) => d.day);
+    expect(days).toEqual([...days].sort());
+  });
+
+  it('итоги недели, сутки и таблица — про один и тот же набор объявлений', async () => {
+    const { env, put } = fixture();
+    for (const d of [0, 1, 2, 3]) { put(d, 'live', `p${d}`); put(d, 'live', `q${d}`); }
+    put(1, 'arch', 'r1');
+    put(1, 'hid', 'hidden1');
+    put(9, 'live', 'old1');                // вне окна 7 дней
+    const w = await itemViewWindows(env, 12);
+    expect(w.week).toEqual({ views: 9, listings: 2 });
+    // сумма суток окна равна итогам недели — выборка одна
+    expect(w.days.reduce((a, d) => a + d.views, 0)).toBe(w.week.views);
+    expect(w.rows.map((r) => [r.id, r.week, r.today, r.total]))
+      .toEqual([['live', 8, 2, 9], ['arch', 1, 0, 1]]);
+    // скрытая заявка не попала ни в строки, ни в итоги
+    expect(w.days.some((d) => d.listings > 2)).toBe(false);
+    expect(w.rows.some((r) => r.id === 'hid')).toBe(false);
+  });
+
+  it('отчёт «за всё время» на том же SQLite: те же люди, те же заявки', async () => {
+    const { env, put } = fixture();
+    put(0, 'live', 'a1'); put(0, 'live', 'a2'); put(40, 'live', 'a3');
+    put(0, 'arch', 'b1');
+    put(0, 'hid', 'h1');
+    put(0, 'gone', 'd1');
+    put(0, 'live', 'bot1', { bot: 1 });
+    const top = await listMostViewed(env, 10);
+    expect(top.map((l) => [l.id, l.views])).toEqual([['live', 3], ['arch', 1]]);
+    // окна суток при этом видят только последние семь дней
+    const w = await itemViewWindows(env, 12);
+    expect(w.rows.map((r) => [r.id, r.week, r.total])).toEqual([['live', 2, 3], ['arch', 1, 1]]);
+  });
+
+  it('старый просмотр вне окна: «сегодня» пусто, но «всего» его помнит', async () => {
+    const { env, put } = fixture();
+    put(30, 'live', 'ancient');
+    const w = await itemViewWindows(env, 12);
+    expect(w.today).toBeNull();
+    expect(w.week).toEqual({ views: 0, listings: 0 });
+    expect(w.rows, 'в окне строк нет: объявление смотрели месяц назад').toEqual([]);
   });
 });

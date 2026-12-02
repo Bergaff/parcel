@@ -2575,7 +2575,7 @@ function flowBox(flow) {
   ].filter(Boolean));
 }
 
-function viewedBox(topViewed, viewWindows) {
+function viewedBox(topViewed, viewWindows, viewWindowsError) {
   const items = Array.isArray(topViewed) ? topViewed : [];
   const w = viewWindows || null;
   if (!items.length && !w) return null;
@@ -2586,6 +2586,13 @@ function viewedBox(topViewed, viewWindows) {
     class: 'admin-contact',
     text: `${win('Сегодня', w.today, w.todayDay)} · ${win('вчера', w.yesterday, w.yesterdayDay)} · ` +
       `за 7 дней (с ${fmtDate(w.sinceDay)}): просмотров ${num(w.week && w.week.views)}, объявлений ${num(w.week && w.week.listings)}.`,
+  }) : null;
+  // Окна не приехали из-за ошибки сервера — говорим прямо и показываем
+  // причину: молчаливый откат на таблицу «за всё время» выглядит как «фичи
+  // нет», а не как «сломалось» (так и было в v0.4.80–0.4.81)
+  const failed = !w && viewWindowsError ? el('p', {
+    class: 'admin-err',
+    text: `Просмотры за сутки не посчитались: ${viewWindowsError}. Ниже — только просмотры за всё время.`,
   }) : null;
   // Если окна суток в ответе нет (сервер старше этой сборки), колонки
   // «сегодня / вчера / 7 дней» не рисуем вовсе: нули в них читались бы как
@@ -2610,6 +2617,7 @@ function viewedBox(topViewed, viewWindows) {
   });
   return el('section', { class: 'admin-card stats-viewed' }, [
     el('h3', { class: 'match-history-head', text: 'Самые просматриваемые' }),
+    failed,
     summary,
     table,
     el('p', {
@@ -2757,7 +2765,7 @@ async function renderAdminStats() {
   // поток заявок и просмотры показываем всегда — даже если опубликованных
   // объявлений ещё нет (например, всё отклонили)
   const flow = flowBox(data.flow);
-  const viewed = viewedBox(data.topViewed, data.viewWindows);
+  const viewed = viewedBox(data.topViewed, data.viewWindows, data.viewWindowsError);
   const usernames = usernamesBox(data.topUsernames);
   const carry = carryBox(data.carry);
   if (months.length === 0) {

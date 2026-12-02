@@ -77,6 +77,7 @@ const server = {
   autoStatsOver: null as Loose | null, // подменить сводку (пустые счётчики, сбой)
   statsDays: null as Loose[] | null, // подменить ряд суток потока (медиана недели)
   statsNoWindows: false,             // ответ без viewWindows (сервер старше сборки)
+  statsViewError: '',                // окна суток не посчитались: текст ошибки
   matchPairs: [
     {
       score: 80, reasons: ['маршрут', 'даты рядом'],
@@ -310,6 +311,9 @@ function makeFetch(calls: string[]) {
         return { body: { ok: true, deleted: true, item: listing({ status: 'published' }) } };
       }
       if (path === '/api/admin/stats') {
+        // окна суток либо приехали, либо нет: ошибка сервера и «сервер старше
+        // сборки» дают один и тот же ответ — viewWindows: null
+        const noWindows = server.statsNoWindows || server.statsViewError !== '';
         return {
           body: {
             months: [{
@@ -330,10 +334,11 @@ function makeFetch(calls: string[]) {
               months: [{ key: '2026-09', label: '2026-09', arrived: 7, approved: 5, rejected: 1, offers: 4, requests: 3 }],
             },
             topViewed: [
-              { id: ID, fromCity: 'Варшава', toCity: 'Минск', views: 42, today: 4, yesterday: 7, week: 21, status: 'published', departureDate: '2030-05-20', createdAt: '2026-09-10T08:00:00.000Z', path: `/item/${ID}` },
+              { id: ID, fromCity: 'Варшава', toCity: 'Минск', views: 42, ...(noWindows ? {} : { today: 4, yesterday: 7, week: 21 }), status: 'published', departureDate: '2030-05-20', createdAt: '2026-09-10T08:00:00.000Z', path: `/item/${ID}` },
             ],
             // «какие и сколько объявлений посмотрели сегодня/вчера/за неделю»
-            viewWindows: server.statsNoWindows ? null : {
+            viewWindowsError: server.statsViewError || null,
+            viewWindows: noWindows ? null : {
               todayDay: '2026-09-22', yesterdayDay: '2026-09-21', sinceDay: '2026-09-16',
               today: { day: '2026-09-22', views: 4, listings: 2 },
               yesterday: { day: '2026-09-21', views: 7, listings: 3 },
@@ -1700,6 +1705,26 @@ describe('админка', () => {
     expect(Array.from(viewed.querySelectorAll('tbody td')).map((td) => td.textContent)[0]).toBe('42');
     expect(viewed.textContent).not.toContain('Сегодня (');
     server.statsNoWindows = false;
+    byId('admin-tab-pending').click();
+    await settle(100);
+  });
+
+  it('вкладка «итоги»: окна суток не посчитались — причина видна, а не молчаливый откат', async () => {
+    // так выглядел сбой v0.4.80: запрос падал, ошибка пряталась в .catch,
+    // и блок показывал прежнюю таблицу — отличить «нет фичи» от «сломалось»
+    // было нельзя
+    server.statsViewError = 'D1_ERROR: ambiguous column name: day';
+    byId('admin-tab-stats').click();
+    await settle(120);
+    const viewed = win.document.querySelector('.stats-viewed') as HTMLElement;
+    expect(viewed, 'блок на месте').not.toBeNull();
+    expect(viewed.querySelector('.admin-err')!.textContent).toContain('ambiguous column name: day');
+    expect(viewed.textContent).toContain('Просмотры за сутки не посчитались');
+    expect(viewed.textContent).toContain('Ниже — только просмотры за всё время');
+    expect(Array.from(viewed.querySelectorAll('thead th')).map((th) => th.textContent))
+      .toEqual(['заявка', 'просмотров', 'выезд', 'статус']);
+    expect(viewed.querySelector('tbody a')!.getAttribute('href')).toBe(`/item/${ID}`);
+    server.statsViewError = '';
     byId('admin-tab-pending').click();
     await settle(100);
   });
