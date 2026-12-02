@@ -1558,10 +1558,12 @@ describe('админка', () => {
     const medianLine = chart!.querySelector('line.flow-median');
     expect(medianLine, 'пунктирная линия медианы').not.toBeNull();
     expect(medianLine!.getAttribute('stroke-dasharray'), 'именно пунктир').toBeTruthy();
-    expect(chart!.querySelector('.flow-median-label')!.textContent).toBe('медиана недели: 3,5');
-    expect(flow.textContent).toContain('Медиана последних 7 дней: 3,5 заявки в день');
-    expect(flow.textContent).toContain('столбец выше линии означает день объёмнее этой недели');
+    expect(chart!.querySelector('.flow-median-label')!.textContent).toBe('медиана: 3,5');
+    expect(flow.textContent).toContain('Медиана последних 2 суток — пунктир на графике: 3,5 заявки в день');
+    expect(flow.textContent).toContain('Столбец выше линии — день объёмнее медианы недели, ниже — меньше');
     expect(flow.querySelector('.flow-legend')!.textContent).toContain('медиана недели');
+    // что именно нарисовано и что в таблице — подписано, иначе цифры врут
+    expect(flow.textContent).toContain('График — последние 2 суток окна, таблица ниже — до 40 строк.');
     // линия не выше максимума столбцов и не ниже нуля — иначе она врёт про уровень
     const y = Number(medianLine!.getAttribute('y1')!);
     expect(y).toBeGreaterThan(0);
@@ -1575,6 +1577,8 @@ describe('админка', () => {
     expect(flow2.textContent).toContain('сентябрь 2026');
     // у месячного столбца другой масштаб: медианы суток на нём быть не должно
     expect(flow2.querySelector('line.flow-median'), 'медиана только в режиме «по дням»').toBeNull();
+    expect(flow2.textContent).toContain('пунктир рисуется только в режиме «по дням»');
+    expect(flow2.textContent).toContain('График и таблица — весь период');
 
     // самые просматриваемые — ссылка на карточку
     const viewed = win.document.querySelector('.stats-viewed') as HTMLElement;
@@ -1638,16 +1642,28 @@ describe('админка', () => {
     (Array.from(flow0.querySelectorAll('button')).find((b) => b.textContent === 'по дням') as HTMLElement).click();
     await settle(100);
     const flow = win.document.querySelector('.stats-flow') as HTMLElement;
-    // последние семь суток: 2, 4, 6, 8, 10, 12, 14 → медиана 8.
-    // Первые три (по единице) в окно не входят: по всему ряду было бы 5,
-    // по первым семи — 2; оба значения означали бы «уровень не этой недели»
-    expect(flow.querySelector('.flow-median-label')!.textContent).toBe('медиана недели: 8');
-    expect(flow.textContent).toContain('Медиана последних 7 дней: 8 заявок в день');
+    // график — последние семь суток: 2, 4, 6, 8, 10, 12, 14 → медиана 8.
+    // Первые три (по единице) не нарисованы и в медиану не входят: по всему
+    // ряду было бы 5, по первым семи — 2; оба значения — «уровень не этой недели»
+    expect(flow.querySelector('.flow-median-label')!.textContent).toBe('медиана: 8');
+    expect(flow.textContent).toContain('Медиана последних 7 суток — пунктир на графике: 8 заявок в день');
+    expect(flow.textContent).toContain('График — последние 7 суток окна, таблица ниже — до 40 строк.');
+    // на графике ровно неделя (7 дней × 2 сегмента), а три старых дня не нарисованы
+    const chart = flow.querySelector('svg.flow-chart') as SVGElement;
+    expect(chart.querySelectorAll('rect')).toHaveLength(14);
+    expect(chart.textContent).toContain('13 сен');
+    expect(chart.textContent).toContain('19 сен');
+    expect(chart.textContent, 'старых дней на графике нет').not.toContain('10 сен');
+    // таблица ниже не тронута: все 10 строк окна, включая ненарисованные дни
+    expect(Array.from(flow.querySelectorAll('tbody th')).map((th) => th.textContent).slice(0, 3))
+      .toEqual(['10 сен', '11 сен', '12 сен']);
     // линия внутри поля графика: выше самого низкого столбца, ниже самого высокого
     const y = Number(flow.querySelector('line.flow-median')!.getAttribute('y1')!);
     expect(y).toBeGreaterThan(0);
     expect(y).toBeLessThan(132); // chartH = 150 - 18
     expect(flow.querySelectorAll('tbody tr')).toHaveLength(10);
+    // столбцы недели широкие: тонкие палочки на всю ширину карточки не читались
+    expect(Number(chart.querySelectorAll('rect')[0]!.getAttribute('width')!)).toBeGreaterThan(28);
     server.statsDays = null;
     byId('admin-tab-pending').click();
     await settle(100);
@@ -1664,8 +1680,9 @@ describe('админка', () => {
     const flow = win.document.querySelector('.stats-flow') as HTMLElement;
     // нулевой уровень рисовать нечего: линия на нуле ничего не означает
     expect(flow.querySelector('line.flow-median'), 'линии медианы нет').toBeNull();
-    expect(flow.textContent).not.toContain('Медиана последних 7 дней');
+    expect(flow.textContent).not.toContain('Медиана последних');
     expect(flow.textContent).not.toContain('медиана недели');
+    expect(flow.textContent).toContain('График — последние 3 суток окна');
     server.statsDays = null;
     byId('admin-tab-pending').click();
     await settle(100);

@@ -2363,7 +2363,9 @@ function flowChart(rows, unit, median) {
   const level = typeof median === 'number' && median > 0 && unit === 'day' ? median : null;
   const max = Math.max(1, level || 0, ...data.map((r) => (r.offers || 0) + (r.requests || 0)));
   const step = W / data.length;
-  const bar = Math.max(3, Math.min(28, step - 3));
+  // столбцов теперь немного (неделя по дням, до 13 недель, до 3 месяцев) —
+  // тонкие палочки на всю ширину карточки читались как пустой график
+  const bar = Math.max(3, Math.min(56, step - 6));
   let bars = '';
   data.forEach((r, i) => {
     const total = (r.offers || 0) + (r.requests || 0) || 1;
@@ -2382,7 +2384,9 @@ function flowChart(rows, unit, median) {
   const every = Math.max(1, Math.ceil(data.length / 8));
   data.forEach((r, i) => {
     if (i % every !== 0 && i !== data.length - 1) return;
-    const d = unit === 'month' ? r.key.slice(5) : String(r.key || r.day).slice(8);
+    // по дням подписываем «13 сен»: столбцов семь, место есть, а голое число
+    // без месяца на недельном графике непонятно
+    const d = unit === 'month' ? r.key.slice(5) : unit === 'day' ? fmtDate(r.day) : String(r.key || r.day).slice(8);
     labels += `<text x="${(i * step + step / 2).toFixed(1)}" y="${H - 4}" font-size="10" text-anchor="middle" fill="#6f675a">${d}</text>`;
   });
   // пунктир медианы — только в режиме «по дням»: у недельного и месячного
@@ -2393,9 +2397,9 @@ function flowChart(rows, unit, median) {
     const ty = y < 14 ? y + 11 : y - 3;
     medianLine = `<line class="flow-median" x1="0" y1="${y.toFixed(1)}" x2="${W}" y2="${y.toFixed(1)}"` +
       ` stroke="#a43a10" stroke-width="1" stroke-dasharray="5 4" opacity="0.85">` +
-      `<title>медиана последних 7 дней: ${fmtMedian(level)} заявок в день</title></line>` +
+      `<title>медиана нарисованных дней: ${fmtMedian(level)} заявок в день</title></line>` +
       `<text class="flow-median-label" x="${W - 4}" y="${ty.toFixed(1)}" font-size="10" text-anchor="end" fill="#a43a10">` +
-      `медиана недели: ${fmtMedian(level)}</text>`;
+      `медиана: ${fmtMedian(level)}</text>`;
   }
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
@@ -2496,16 +2500,28 @@ function autoPubBox(d) {
   return el('section', { class: 'admin-card stats-autopub' }, nodes);
 }
 
+/* Сколько суток рисует график «по дням»: последняя неделя. Просьба владельца
+   30.11.2026 — «на графике сократить до 1 недели визуал и расчёт медианы,
+   а таблицу ниже не трогать»: 40 столбцов окна в 90 суток читались как «график
+   уходит вдаль», а сравнить последний день с медианой было нельзя. */
+const CHART_DAYS = 7;
+
 function flowBox(flow) {
   if (!flow) return null;
   const unit = statsFlowUnit;
-  // дни в payload идут «старые → новые», поэтому последние семь — хвост ряда
+  // дни в payload идут «старые → новые», поэтому последняя неделя — хвост ряда
   const daily = Array.isArray(flow.days) ? flow.days : [];
-  // медиана той же величины, что и высота столбца: везут + нужно передать.
-  // Неделя без заявок (0) уровнем не рисуется: линия на нуле ничего не значит
-  const medianRaw = medianOf(daily.slice(-7).map((r) => (r.offers || 0) + (r.requests || 0)));
+  const rows = unit === 'day' ? daily : (unit === 'week' ? (flow.weeks || []) : (flow.months || []));
+  // график «по дням» — только неделя; в неделях и месяцах столбцов и так мало
+  const week = daily.slice(-CHART_DAYS);
+  const chartRows = unit === 'day' ? week : rows;
+  // медиана той же величины, что и высота столбца (везут + нужно передать),
+  // и по тем же самым дням, которые нарисованы. Неделя без заявок (0) уровнем
+  // не рисуется: линия на нуле ничего не значит
+  const medianRaw = medianOf(week.map((r) => (r.offers || 0) + (r.requests || 0)));
   const median = medianRaw != null && medianRaw > 0 ? medianRaw : null;
-  const rows = unit === 'day' ? (flow.days || []) : (unit === 'week' ? (flow.weeks || []) : (flow.months || []));
+  // «7 суток», «2 суток», «1 сутки» — без дыр в склонении, если окно короче недели
+  const span = `${week.length} ${week.length === 1 ? 'сутки' : plural(week.length, 'сутки', 'суток', 'суток')}`;
   const totals = rows.reduce((a, r) => ({
     arrived: a.arrived + (r.arrived || 0),
     approved: a.approved + (r.approved || 0),
@@ -2536,8 +2552,16 @@ function flowBox(flow) {
     el('p', {
       class: 'admin-contact',
       text: `Всего за период: пришло ${totals.arrived} (везут ${totals.offers} · передать ${totals.requests}), одобрено ${totals.approved}, отклонено ${totals.rejected}. Считается по дате подачи заявки; историю cron фиксирует снимком по дням.` +
-        (median != null ? ` Медиана последних 7 дней: ${fmtMedian(median)} ${plural(Math.round(median), 'заявка', 'заявки', 'заявок')} в день — пунктир на графике «по дням»: столбец выше линии означает день объёмнее этой недели, ниже — меньше.` : ''),
+        (unit === 'day'
+          ? ` График — последние ${span} окна, таблица ниже — до 40 строк.`
+          : ' График и таблица — весь период; сутки на них не дробятся.'),
     }),
+    median != null ? el('p', {
+      class: 'admin-contact flow-median-note',
+      text: unit === 'day'
+        ? `Медиана последних ${span} — пунктир на графике: ${fmtMedian(median)} ${plural(Math.round(median), 'заявка', 'заявки', 'заявок')} в день. Столбец выше линии — день объёмнее медианы недели, ниже — меньше.`
+        : `Медиана последних 7 дней: ${fmtMedian(median)} ${plural(Math.round(median), 'заявка', 'заявки', 'заявок')} в день (пунктир рисуется только в режиме «по дням»).`,
+    }) : null,
     el('p', { class: 'flow-legend' }, [
       el('span', { class: 'flow-leg flow-leg-offer', text: '■ везут' }),
       el('span', { class: 'flow-leg flow-leg-request', text: '■ нужно передать' }),
@@ -2546,7 +2570,7 @@ function flowBox(flow) {
     el('div', { class: 'admin-card-actions' }, [
       seg('day', 'по дням'), seg('week', 'по неделям'), seg('month', 'по месяцам'),
     ]),
-    rows.length ? flowChart(rows, unit, median) : null,
+    chartRows.length ? flowChart(chartRows, unit, median) : null,
     rows.length ? table : el('p', { class: 'empty-note', text: 'Данных пока нет — счётчики начнут накапливаться с первым прогоном (кнопка «пересчитать» или ночной cron).' }),
   ].filter(Boolean));
 }

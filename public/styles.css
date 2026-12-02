@@ -797,6 +797,7 @@ button { font-family: inherit; }
 .flow-leg-offer { color: #47571f; }
 .flow-leg-request { color: #a43a10; }
 .flow-leg-median { color: #a43a10; opacity: .8; }
+.stats-flow .flow-median-note { margin: -6px 0 12px; }
 /* Блок «Автоодобрение»: счётчики по дням и признаки задержки */
 .stats-autopub .admin-contact { margin: 0 0 10px; }
 .stats-autopub .admin-card-actions { margin: 0 0 4px; }
