@@ -798,6 +798,18 @@ button { font-family: inherit; }
 .flow-leg-request { color: #a43a10; }
 .flow-leg-median { color: #a43a10; opacity: .8; }
 .stats-flow .flow-median-note { margin: -6px 0 12px; }
+/* Заголовки таблицы «Самые просматриваемые» — кнопки сортировки. Стрелку
+   рисует CSS по aria-sort, чтобы в тексте заголовка не было лишних символов
+   (его читают и тесты, и скрины). */
+.stats-viewed thead th .sort-btn {
+  background: none; border: 0; padding: 0; margin: 0;
+  font: inherit; color: inherit; letter-spacing: inherit; text-transform: inherit;
+  cursor: pointer;
+}
+.stats-viewed thead th .sort-btn:hover { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+.stats-viewed thead th[aria-sort] .sort-btn { color: var(--ink); }
+.stats-viewed thead th[aria-sort="descending"] .sort-btn::after { content: ' ↓'; }
+.stats-viewed thead th[aria-sort="ascending"] .sort-btn::after { content: ' ↑'; }
 /* Блок «Автоодобрение»: счётчики по дням и признаки задержки */
 .stats-autopub .admin-contact { margin: 0 0 10px; }
 .stats-autopub .admin-card-actions { margin: 0 0 4px; }

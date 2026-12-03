@@ -886,6 +886,11 @@ const ADMIN_KEY_STORAGE = 'popoutka_admin_key';
 let adminTab = 'pending'; // 'pending' | 'board' | 'chats' | 'match' | 'dupes' | 'rejected' | 'stats' | 'forum'
 let statsMonth = null; // выбранный месяц на вкладке «итоги»
 let statsFlowUnit = 'day'; // 'day' | 'week' | 'month' — поток заявок в итогах
+/* Сортировка таблицы «Самые просматриваемые» (клик по заголовку колонки).
+   Порядок — настройка взгляда, живёт до перезагрузки; сервер при клике не
+   дёргаем: строки уже в ответе, тяжёлые запросы к D1 повторять незачем. */
+let statsViewedSort = { key: 'week', dir: 'desc' };
+let statsViewedData = null; // последний ответ /api/admin/stats — для перерисовки без сети
 let forumDays = 30; // период статистики канала: 7 | 30 | 0 (всё время)
 let adminEditId = null; // id заявки, открытой на редактирование
 let adminItems = [];   // список открытой вкладки — правим на месте, без перезагрузки
@@ -2575,6 +2580,46 @@ function flowBox(flow) {
   ].filter(Boolean));
 }
 
+/* Значение колонки для сортировки: числа — числами, остальное — текстом. */
+function viewedSortValue(l, key) {
+  if (key === 'route') return `${l.fromCity} → ${l.toCity}`;
+  if (key === 'departure') return l.departureDate || '';
+  if (key === 'status') return l.status === 'expired' ? 'архив' : 'на доске';
+  return Number(l[key] || 0);
+}
+
+const viewedRoute = (l) => `${l.fromCity} → ${l.toCity}`;
+
+function sortViewed(items, key, dir) {
+  const mul = dir === 'asc' ? 1 : -1;
+  return items.slice().sort((a, b) => {
+    // дата «не указана» — всегда в конец: она не больше и не меньше настоящей
+    if (key === 'departure' && (!a.departureDate || !b.departureDate)) {
+      return a.departureDate ? -1 : b.departureDate ? 1 : 0;
+    }
+    const va = viewedSortValue(a, key);
+    const vb = viewedSortValue(b, key);
+    const by = typeof va === 'number' && typeof vb === 'number'
+      ? va - vb
+      : String(va).localeCompare(String(vb), 'ru');
+    // при равенстве порядок устойчивый — по маршруту, иначе строки прыгают
+    return by * mul || viewedRoute(a).localeCompare(viewedRoute(b), 'ru');
+  });
+}
+
+/** Клик по заголовку: та же колонка — перевернуть, другая — начать с
+ *  убывания для чисел и с возрастания для текста/дат. */
+function setViewedSort(key) {
+  const textual = key === 'route' || key === 'departure' || key === 'status';
+  statsViewedSort = statsViewedSort.key === key
+    ? { key, dir: statsViewedSort.dir === 'desc' ? 'asc' : 'desc' }
+    : { key, dir: textual ? 'asc' : 'desc' };
+  if (!statsViewedData) return;
+  const old = document.querySelector('.stats-viewed');
+  const fresh = viewedBox(statsViewedData.topViewed, statsViewedData.viewWindows, statsViewedData.viewWindowsError);
+  if (old && fresh) old.replaceWith(fresh);
+}
+
 function viewedBox(topViewed, viewWindows, viewWindowsError) {
   const items = Array.isArray(topViewed) ? topViewed : [];
   const w = viewWindows || null;
@@ -2597,13 +2642,35 @@ function viewedBox(topViewed, viewWindows, viewWindowsError) {
   // Если окна суток в ответе нет (сервер старше этой сборки), колонки
   // «сегодня / вчера / 7 дней» не рисуем вовсе: нули в них читались бы как
   // «никто не смотрел», а это неправда — их просто никто не посчитал.
-  const head = w
-    ? ['заявка', 'сегодня', 'вчера', '7 дней', 'всего', 'выезд', 'статус']
-    : ['заявка', 'просмотров', 'выезд', 'статус'];
+  const columns = w
+    ? [['route', 'заявка'], ['today', 'сегодня'], ['yesterday', 'вчера'], ['week', '7 дней'],
+       ['views', 'всего'], ['departure', 'выезд'], ['status', 'статус']]
+    : [['route', 'заявка'], ['views', 'просмотров'], ['departure', 'выезд'], ['status', 'статус']];
+  // без окон суток сортировать нечего по-своему — оставляем порядок сервера
+  const sortKey = columns.some(([k]) => k === statsViewedSort.key) ? statsViewedSort.key : (w ? 'week' : null);
+  const dir = statsViewedSort.dir === 'asc' ? 'asc' : 'desc';
+  const shown = sortKey ? sortViewed(items, sortKey, dir) : items;
+  const head = columns.map(([key, label]) => {
+    const active = key === sortKey;
+    const th = el('th', { scope: 'col' }, [
+      el('button', {
+        class: 'sort-btn',
+        type: 'button',
+        text: label,
+        title: active
+          ? `Сортировка по «${label}» — нажмите, чтобы перевернуть`
+          : `Сортировать по «${label}»`,
+        onclick: () => setViewedSort(key),
+      }),
+    ]);
+    // стрелку рисует CSS по aria-sort: в тексте заголовка мусора нет
+    if (active) th.setAttribute('aria-sort', dir === 'asc' ? 'ascending' : 'descending');
+    return th;
+  });
   const counts = (l) => (w ? [num(l.today), num(l.yesterday), num(l.week), num(l.views)] : [num(l.views)]);
   const table = items.length ? el('table', { class: 'stats-table stats-table-wide' }, [
-    el('thead', {}, [el('tr', {}, head.map((t) => el('th', { text: t })))]),
-    el('tbody', {}, items.map((l) => el('tr', {}, [
+    el('thead', {}, [el('tr', {}, head)]),
+    el('tbody', {}, shown.map((l) => el('tr', {}, [
       el('th', { scope: 'row' }, [el('a', { href: l.path, target: '_blank', rel: 'noopener', text: `${l.fromCity} → ${l.toCity}` })]),
       ...counts(l).map((n) => el('td', { class: 'mono', text: String(n) })),
       el('td', { class: 'mono', text: l.departureDate ? fmtDate(l.departureDate) : '—' }),
@@ -2623,7 +2690,7 @@ function viewedBox(topViewed, viewWindows, viewWindowsError) {
     el('p', {
       class: 'form-note',
       text: 'Уникальные люди: без ботов и без ваших собственных заходов, один человек засчитывается один раз в сутки на объявление. Считаются и прямые заходы (поиск, ссылки из Telegram), и клики по доске. Живые и архивные заявки; удалённые и скрытые из подсчёта выпадают.' + (w
-        ? ' В отчёте сутки минские (МСК), как в потоке заявок выше; сама отметка хранится по UTC-дню, поэтому заход у границы полночи может попасть в соседние сутки. «Сегодня», «вчера» и «7 дней» — просмотры карточки за эти окна, «всего» — за всё время (метки живут 400 дней). Сверху — те, кого смотрят на этой неделе, даже если за всё время они не в топе.'
+        ? ' Клик по заголовку колонки сортирует таблицу, повторный клик переворачивает порядок (сортируются строки этого отчёта — сервер заново не спрашиваем). В отчёте сутки минские (МСК), как в потоке заявок выше; сама отметка хранится по UTC-дню, поэтому заход у границы полночи может попасть в соседние сутки. «Сегодня», «вчера» и «7 дней» — просмотры карточки за эти окна, «всего» — за всё время (метки живут 400 дней). Сверху — те, кого смотрят на этой неделе, даже если за всё время они не в топе.'
         : ''),
     }),
   ]);
@@ -2765,6 +2832,7 @@ async function renderAdminStats() {
   // поток заявок и просмотры показываем всегда — даже если опубликованных
   // объявлений ещё нет (например, всё отклонили)
   const flow = flowBox(data.flow);
+  statsViewedData = { topViewed: data.topViewed, viewWindows: data.viewWindows, viewWindowsError: data.viewWindowsError };
   const viewed = viewedBox(data.topViewed, data.viewWindows, data.viewWindowsError);
   const usernames = usernamesBox(data.topUsernames);
   const carry = carryBox(data.carry);

@@ -335,6 +335,12 @@ function makeFetch(calls: string[]) {
             },
             topViewed: [
               { id: ID, fromCity: 'Варшава', toCity: 'Минск', views: 42, ...(noWindows ? {} : { today: 4, yesterday: 7, week: 21 }), status: 'published', departureDate: '2030-05-20', createdAt: '2026-09-10T08:00:00.000Z', path: `/item/${ID}` },
+              // две строки рядом — без них сортировку заголовками не проверить.
+              // Порядок как отдаёт сервер: по убыванию недели (21, 9, 3), а
+              // заявка без даты выезда стоит между двумя с датами — на ней
+              // видно правило «не указана всегда в конце»
+              { id: 'view-3', fromCity: 'Рига', toCity: 'Москва', views: 5, ...(noWindows ? {} : { today: 9, yesterday: 0, week: 9 }), status: 'published', departureDate: null, createdAt: '2026-09-12T08:00:00.000Z', path: '/item/view-3' },
+              { id: 'view-2', fromCity: 'Прага', toCity: 'Москва', views: 75, ...(noWindows ? {} : { today: 0, yesterday: 1, week: 3 }), status: 'expired', departureDate: '2026-11-05', createdAt: '2026-09-11T08:00:00.000Z', path: '/item/view-2' },
             ],
             // «какие и сколько объявлений посмотрели сегодня/вчера/за неделю»
             viewWindowsError: server.statsViewError || null,
@@ -1725,6 +1731,60 @@ describe('админка', () => {
       .toEqual(['заявка', 'просмотров', 'выезд', 'статус']);
     expect(viewed.querySelector('tbody a')!.getAttribute('href')).toBe(`/item/${ID}`);
     server.statsViewError = '';
+    byId('admin-tab-pending').click();
+    await settle(100);
+  });
+
+  it('вкладка «итоги»: заголовки таблицы просмотров сортируют её без похода на сервер', async () => {
+    byId('admin-tab-stats').click();
+    await settle(120);
+    const requestsBefore = calls.length;
+    const box = () => win.document.querySelector('.stats-viewed') as HTMLElement;
+    const routes = () => Array.from(box().querySelectorAll('tbody th')).map((th) => th.textContent);
+    const thOf = (label: string) => Array.from(box().querySelectorAll('thead th')).find((t) => t.textContent === label)!;
+    const clickHead = (label: string) => (thOf(label).querySelector('button') as HTMLElement).click();
+
+    // заголовки — настоящие кнопки, а не кликабельный текст
+    expect(thOf('всего').querySelector('button')!.getAttribute('type')).toBe('button');
+    // по умолчанию — кого смотрят на этой неделе (21, 9, 3)
+    expect(routes()).toEqual(['Варшава → Минск', 'Рига → Москва', 'Прага → Москва']);
+    expect(thOf('7 дней').getAttribute('aria-sort')).toBe('descending');
+    expect(thOf('всего').getAttribute('aria-sort'), 'у неактивной колонки метки нет').toBeNull();
+
+    // числа: первый клик — по убыванию, повторный — по возрастанию
+    clickHead('всего');
+    expect(routes()).toEqual(['Прага → Москва', 'Варшава → Минск', 'Рига → Москва']);
+    expect(thOf('всего').getAttribute('aria-sort')).toBe('descending');
+    clickHead('всего');
+    expect(routes()).toEqual(['Рига → Москва', 'Варшава → Минск', 'Прага → Москва']);
+    expect(thOf('всего').getAttribute('aria-sort')).toBe('ascending');
+
+    clickHead('сегодня');
+    expect(routes(), 'сегодня больше всех у Риги (9)').toEqual(['Рига → Москва', 'Варшава → Минск', 'Прага → Москва']);
+    clickHead('вчера');
+    expect(routes(), 'вчера — Варшава (7)').toEqual(['Варшава → Минск', 'Прага → Москва', 'Рига → Москва']);
+
+    // текст: первый клик — по возрастанию, русская сортировка
+    clickHead('заявка');
+    expect(routes()).toEqual(['Варшава → Минск', 'Прага → Москва', 'Рига → Москва']);
+    expect(thOf('заявка').getAttribute('aria-sort')).toBe('ascending');
+
+    // выезд: «дата не указана» всегда в конце — в обоих направлениях
+    clickHead('выезд');
+    expect(routes()).toEqual(['Прага → Москва', 'Варшава → Минск', 'Рига → Москва']);
+    clickHead('выезд');
+    expect(routes()).toEqual(['Варшава → Минск', 'Прага → Москва', 'Рига → Москва']);
+
+    clickHead('статус');
+    // «архив» раньше «на доске», а внутри одного статуса — по маршруту
+    expect(routes()).toEqual(['Прага → Москва', 'Варшава → Минск', 'Рига → Москва']);
+
+    // сортировка локальная: ни одного нового запроса
+    expect(calls.length, 'сервер не дёргали').toBe(requestsBefore);
+
+    // возвращаем порядок по умолчанию — следующие тесты ждут его
+    clickHead('7 дней');
+    expect(routes()).toEqual(['Варшава → Минск', 'Рига → Москва', 'Прага → Москва']);
     byId('admin-tab-pending').click();
     await settle(100);
   });
