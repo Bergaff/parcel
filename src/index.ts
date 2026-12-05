@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import type { Env, ListingInput, ListingType } from './types';
 import { normalizeCity, parseRecurring } from './parser';
 import { renderListingsCsv } from './listing-csv';
-import { addReport, archiveExpired, autoPublishStats, clearRejected, countPending, createListing, createListingSafe, deleteListing, deleteListings, deleteMatchRun, deleteSetting, findDuplicate, listForDuplicateSweep, ensureChatLinksTable, findRelated, getChatLinks, getSetting, isAdminOrigin, isHiddenRequestInput, lastAiRunAt, lastSerpCheckAt, listAiRuns, listDailyStats, listCarryStats, carryCategoryBoard, itemViewWindows, listMostViewed, listTopUsernames, listRejected, listSerpHistory, listSerpQueries, isPersonOrigin, listPending, loadStatsSnapshots, pruneDuplicatePending, pruneMatchRuns, pruneRejected, pruneStalePending, archiveFarDepartures, publicListing, relatedListings, getCounts, getListingById, getMatchRun, listAdminBoard, listAllForExport, countFarDepartures, listForMatching, listMatchRuns, listListings, listSourceChats, resetForumStats, saveMatchRun, scrubContactUsernames, setListingPin, setSetting, updateListing, updateListingStatus, upsertChatLink } from './store';
+import { STALE_BOARD_DAYS, addReport, archiveExpired, autoPublishStats, clearRejected, countPending, createListing, createListingSafe, deleteListing, deleteListings, deleteMatchRun, deleteSetting, findDuplicate, listForDuplicateSweep, ensureChatLinksTable, findRelated, getChatLinks, getSetting, isAdminOrigin, isHiddenRequestInput, lastAiRunAt, lastSerpCheckAt, listAiRuns, listDailyStats, listCarryStats, carryCategoryBoard, itemViewWindows, listMostViewed, listTopUsernames, listRejected, listSerpHistory, listSerpQueries, isPersonOrigin, listPending, loadStatsSnapshots, pruneDuplicatePending, pruneMatchRuns, pruneRejected, pruneStalePending, archiveFarDepartures, publicListing, relatedListings, getCounts, getListingById, getMatchRun, listAdminBoard, listAllForExport, countFarDepartures, countStaleBoard, listForMatching, listMatchRuns, listListings, listSourceChats, resetForumStats, saveMatchRun, scrubContactUsernames, setListingPin, setSetting, updateListing, updateListingStatus, upsertChatLink } from './store';
 import { holdReasons } from './auto-publish';
 import type { SerpCheck } from './store';
 import { runAiVisibilityCheck, runSerpCheck, siteDomain } from './seo-watch';
@@ -1089,9 +1089,11 @@ app.get('/api/admin/listings', async (c) => {
   // с perPage:100 молча урезался клампом до 50, и счётчик «Необработано
   // заявок» застревал на 50. Настоящее число очереди приходит отдельно
   // (pendingTotal) — оно не зависит от размера выборки.
-  const boardOdd = c.req.query('odd') === '1';
+  // фильтры вкладки «на доске»: odd=1 — аномальная дата выезда (как было),
+  // stale=1 — долго лежит на доске (больше STALE_BOARD_DAYS суток)
+  const boardFilter = c.req.query('odd') === '1' ? 'far' as const : c.req.query('stale') === '1' ? 'stale' as const : '' as const;
   const items = isBoard
-    ? await listAdminBoard(c.env, 200, boardOdd ? undefined : c.req.query('q'), boardOdd)
+    ? await listAdminBoard(c.env, 200, boardFilter ? undefined : c.req.query('q'), boardFilter)
     : await listPending(c.env, 200);
   // происхождение заявки — штампы «от админа» / «с сайта» / «из чата» /
   // «от другого человека» в карточке
@@ -1115,7 +1117,18 @@ app.get('/api/admin/listings', async (c) => {
     // такие же уже в архиве: кнопка «убрать все такие» убирает только
     // действующие, число не должно смешивать статусы
     const far = await countFarDepartures(c.env).catch(() => ({ published: 0, archived: 0 }));
-    return c.json({ items: withOrigin, farCount: far.published, farArchived: far.archived });
+    // второй признак подозрительной заявки: лежит на доске дольше порога.
+    // Порог отдаём вместе со счётчиком — надпись «больше 30 дней» и SQL не
+    // разъедутся, если порог когда-нибудь поменяют
+    const stale = await countStaleBoard(c.env).catch(() => ({ total: 0, oldestDays: null, days: STALE_BOARD_DAYS }));
+    return c.json({
+      items: withOrigin,
+      farCount: far.published,
+      farArchived: far.archived,
+      staleCount: stale.total,
+      staleOldestDays: stale.oldestDays,
+      staleDays: stale.days,
+    });
   }
   const pendingTotal = await countPending(c.env);
   const annotated: Array<Record<string, unknown>> = [];

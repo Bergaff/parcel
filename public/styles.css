@@ -243,8 +243,22 @@ button { font-family: inherit; }
   font-weight: 700;
   line-height: 1.25;
   margin: 0 0 6px;
+  /* Flex, а не инлайн: стрелка между городами вставала на базовую линию текста
+     и «уезжала» по вертикали, когда длинное название города переносилось на
+     вторую строку (жалоба владельца 05.12.2026). Теперь города — элементы
+     строки, а стрелка центрируется по самому высокому из них. */
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
 }
-.route-line .r-arrow { color: var(--accent); margin: 0 8px; font-weight: 400; }
+.route-line .r-arrow {
+  color: var(--accent);
+  margin: 0 8px;
+  font-weight: 400;
+  display: inline-flex;
+  align-items: center;
+  line-height: 1;
+}
 .route-line .r-to { font-weight: 700; }
 /* Маршрут-цепочка («Минск … Варшава»): вместо стрелки многоточие, все города — при наведении */
 .r-arrow.r-via { cursor: help; letter-spacing: 2px; }
@@ -350,8 +364,19 @@ button { font-family: inherit; }
   font-weight: 700;
   line-height: 1.2;
   margin: 0;
+  /* то же, что в .route-line: стрелка по центру, а не на базовой линии */
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
 }
-.d-route .r-arrow { color: var(--accent); margin: 0 12px; font-weight: 400; }
+.d-route .r-arrow {
+  color: var(--accent);
+  margin: 0 12px;
+  font-weight: 400;
+  display: inline-flex;
+  align-items: center;
+  line-height: 1;
+}
 
 .d-meta {
   display: grid;
@@ -496,8 +521,10 @@ button { font-family: inherit; }
   .row-side { flex-direction: row; align-items: center; flex-wrap: wrap; gap: 8px 14px; min-width: 0; }
   /* тип заявки — на уровне маршрута, остальное (написать/скопировать/
      пожаловаться/архив/регулярно/№) — в одну оставшуюся строку, с переносом
-     вместо вылета за экран */
-  .route-line .stamp-route { display: inline-block; margin-left: 10px; vertical-align: 3px; }
+     вместо вылета за экран. vertical-align тут больше не нужен: .route-line
+     стала флексом и центрирует плашку вместе со стрелкой (раньше плашка
+     поднимала строку на 3px, и стрелка между городами съезжала вниз) */
+  .route-line .stamp-route { display: inline-block; margin-left: 10px; }
   .row-side .stamp-side { display: none; }
   .row-no { margin-left: auto; }
   .pair { grid-template-columns: 1fr; }

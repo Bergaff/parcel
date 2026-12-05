@@ -533,14 +533,45 @@ export async function findByIdPrefix(env: Env, prefix: string): Promise<Listing[
   return ((res.results ?? []) as unknown as Array<Record<string, unknown>>).map(mapRow);
 }
 
+/** Сколько суток на доске считается «долго» (второй признак подозрительной
+ *  заявки в админке, просьба владельца 05.12.2026). Порог отдаётся клиенту
+ *  вместе со счётчиком, чтобы надпись «больше 30 дней» не разъезжалась с SQL. */
+export const STALE_BOARD_DAYS = 30;
+
+/** Фильтры вкладки «на доске»: '' — всё, 'far' — аномальная дата выезда,
+ *  'stale' — долго лежит на доске. `true` принят как 'far' (старый вызов). */
+export type BoardFilter = boolean | '' | 'far' | 'stale';
+
 /** Заявки на доске (действующие + архив) — для админ-панели сайта. */
-export async function listAdminBoard(env: Env, limit = 200, q?: string, odd = false): Promise<Listing[]> {
+export async function listAdminBoard(
+  env: Env,
+  limit = 200,
+  q?: string,
+  filter: BoardFilter = false,
+  staleDays = STALE_BOARD_DAYS
+): Promise<Listing[]> {
   await ensurePinColumn(env);
   await ensureRecurringColumn(env);
+  const mode = filter === true || filter === 'far' ? 'far' : filter === 'stale' ? 'stale' : '';
+  // Долго лежит на доске: только действующие (не архив), возраст — от
+  // публикации, а для строк без неё — от создания (тот же COALESCE, что в
+  // сортировке доски и в чистках). Порог строгий: «больше 30 дней» — это
+  // 30 суток и хотя бы секунда. Самые забытые сверху.
+  if (mode === 'stale') {
+    const days = Math.max(1, Math.floor(staleDays));
+    const res = await env.DB.prepare(
+      `SELECT * FROM listings
+        WHERE status = 'published'
+          AND datetime(COALESCE(published_at, created_at)) < datetime('now', '-${days} days')
+        ORDER BY datetime(COALESCE(published_at, created_at)) ASC
+        LIMIT ?`
+    ).bind(limit).all();
+    return withHumanViews(env, ((res.results ?? []) as unknown as Array<Record<string, unknown>>).map(mapRow));
+  }
   // только объявления с подозрительно далёкой датой выезда (дальше 90 дней):
   // кнопка «показать все такие» в админке — парсер подставил следующий год
   // дате без года; поиск по контакту в этом режиме не нужен
-  if (odd) {
+  if (mode === 'far') {
     const res = await env.DB.prepare(
       `SELECT * FROM listings
        WHERE status IN ('published', 'expired') AND recurring IS NULL
@@ -632,6 +663,29 @@ export async function listAllForExport(
  *  в архиве (expired — фильтр их только показывает). Раньше счётчик
  *  смешивал статусы: после архивации строка говорила «N объявлений»,
  *  а кнопка отвечала «Убрано в архив: 0» — все N уже были в архиве. */
+/** Сколько объявлений лежит на доске дольше `days` суток и сколько дней
+ *  самому старому из них — числа для строки «⏳ Больше N дней на доске».
+ *  Считаем только published: архивные лежать и должны. */
+export async function countStaleBoard(
+  env: Env,
+  days = STALE_BOARD_DAYS
+): Promise<{ total: number; oldestDays: number | null; days: number }> {
+  const threshold = Math.max(1, Math.floor(days));
+  const row = await env.DB.prepare(
+    `SELECT COUNT(*) AS n, MIN(COALESCE(published_at, created_at)) AS oldest
+       FROM listings
+      WHERE status = 'published'
+        AND datetime(COALESCE(published_at, created_at)) < datetime('now', '-${threshold} days')`
+  ).first<Record<string, unknown> | null>();
+  const total = Number(row?.n ?? 0);
+  const oldest = row?.oldest ? String(row.oldest) : null;
+  // в базе ISO с «Z» (created_at = new Date().toISOString()); без суффикса
+  // Date разобрал бы строку как местное время и возраст съехал бы на часы
+  const ts = oldest ? new Date(/Z|[+-]\d{2}:?\d{2}$/.test(oldest) ? oldest : `${oldest}Z`).getTime() : NaN;
+  const oldestDays = Number.isFinite(ts) ? Math.max(0, Math.floor((Date.now() - ts) / 86400000)) : null;
+  return { total, oldestDays, days: threshold };
+}
+
 export async function countFarDepartures(env: Env): Promise<{ published: number; archived: number }> {
   await ensureRecurringColumn(env);
   const row = await env.DB.prepare(

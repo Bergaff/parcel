@@ -901,6 +901,13 @@ let adminBoardQuery = ''; // поиск по контакту на вкладк�
 let adminBoardOdd = false; // фильтр «только с аномальной датой выезда» на доске
 let adminBoardFarCount = 0; // таких сейчас НА доске (COUNT с сервера)
 let adminBoardFarArchived = 0; // такие уже в архиве — фильтр их только показывает
+/* Второй признак подозрительной заявки: лежит на доске дольше порога и не в
+   архиве (просьба владельца 05.12.2026). Порог приходит с сервера — надпись
+   «больше 30 дней» не должна разъезжаться с SQL. */
+let adminBoardStale = false; // фильтр «только застаревшие на доске»
+let adminBoardStaleCount = 0; // сколько таких (COUNT с сервера)
+let adminBoardStaleOldest = null; // возраст самого старого, дней
+let adminBoardStaleDays = 30; // порог с сервера
 
 function adminKey() { return localStorage.getItem(ADMIN_KEY_STORAGE) || ''; }
 
@@ -1025,6 +1032,38 @@ function holdNote(l) {
   ]);
 }
 
+/** Сколько суток объявление на доске: от публикации, а без неё — от создания
+ *  (тот же COALESCE(published_at, created_at), что в SQL сервера). */
+function daysOnBoard(l) {
+  const iso = l.publishedAt || l.createdAt;
+  if (!iso) return null;
+  const t = new Date(iso).getTime();
+  return Number.isFinite(t) ? Math.max(0, Math.floor((Date.now() - t) / 86400000)) : null;
+}
+
+/* «Долго на доске» — второй признак подозрительной заявки после аномальной
+   даты выезда. Плашка показывается только в режиме фильтра: на полной доске
+   она легла бы на каждую вторую карточку и перестала бы что-то значить.
+   Почему заявка до сих пор не в архиве — говорим прямо: регулярный рейс,
+   нет даты выезда, дата прошла (должен был убрать cron) или дата впереди. */
+function staleBoardNote(l) {
+  if (!adminBoardStale) return null;
+  const days = daysOnBoard(l);
+  if (days == null || days < adminBoardStaleDays) return null;
+  const departed = l.departureDate ? new Date(`${l.departureDate}T00:00:00`).getTime() : NaN;
+  const why = l.recurring
+    ? 'Регулярный рейс: расписание живёт дольше одной даты, поэтому заявка и не ушла в архив.'
+    : !l.departureDate
+      ? 'Дата выезда не указана — такие не уходят в архив сами: проверьте, актуальна ли заявка.'
+      : Number.isFinite(departed) && departed < Date.now()
+        ? 'Дата выезда уже прошла — заявка должна была уйти в архив ночным cron: проверьте, почему она ещё на доске.'
+        : `Выезд ${fmtFullDate(l.departureDate)} — дата впереди, заявка ещё может быть живой.`;
+  return el('p', { class: 'dup-warn dup-suspect' }, [
+    el('b', { text: `⏳ На доске ${days} ${plural(days, 'день', 'дня', 'дней')}. ` }),
+    why,
+  ]);
+}
+
 /* Подозрительно далёкая дата выезда: «выезд 29 сентября 2027», добавлено
    30 сентября 2026 — в объявлении была дата без года, день уже прошёл, и
    парсер подставил следующий (src/parser.ts: «если дата без года уже
@@ -1132,6 +1171,7 @@ function adminCard(l, mode = 'pending') {
   return el('article', { class: 'admin-card', 'data-id': l.id }, [
     duplicateNote(l),
     oddDepartureNote(l),
+    staleBoardNote(l),
     holdNote(l),
     el('h3', { class: 'route-line' }, [
       l.fromCity,
@@ -1280,7 +1320,7 @@ async function loadAdmin() {
   }
   try {
     const listUrl = adminTab === 'board'
-      ? `/api/admin/listings?tab=board${adminBoardOdd ? '&odd=1' : adminBoardQuery ? `&q=${encodeURIComponent(adminBoardQuery)}` : ''}`
+      ? `/api/admin/listings?tab=board${adminBoardOdd ? '&odd=1' : adminBoardStale ? '&stale=1' : adminBoardQuery ? `&q=${encodeURIComponent(adminBoardQuery)}` : ''}`
       : `/api/admin/listings?tab=${adminTab}`;
     const res = await adminApi(listUrl);
     if (res.status === 401) {
@@ -1301,6 +1341,9 @@ async function loadAdmin() {
     if (adminTab === 'board') {
       adminBoardFarCount = data.farCount ?? 0;
       adminBoardFarArchived = data.farArchived ?? 0;
+      adminBoardStaleCount = data.staleCount ?? 0;
+      adminBoardStaleOldest = Number.isFinite(data.staleOldestDays) ? data.staleOldestDays : null;
+      adminBoardStaleDays = Number(data.staleDays) > 0 ? Number(data.staleDays) : 30;
     }
     renderAdminItems();
   } catch {
@@ -1321,6 +1364,17 @@ function updateAdminCount() {
       $('#admin-count').textContent = n === 0
         ? 'Объявлений с аномальной датой выезда больше нет.'
         : `С аномальной датой выезда: ${n} — только такие объявления`;
+      return;
+    }
+    if (adminTab === 'board' && adminBoardStale) {
+      // таких может быть больше, чем влезает в список (200 карточек): число
+      // берём с сервера (COUNT), а про урезанный список говорим прямо
+      const total = Math.max(adminBoardStaleCount, n);
+      $('#admin-count').textContent = n === 0
+        ? `Объявлений, которые лежат на доске больше ${adminBoardStaleDays} дней, нет.`
+        : total > n
+          ? `Дольше ${adminBoardStaleDays} дней на доске: ${total} — показаны ${n} ${plural(n, 'самая старая', 'самые старые', 'самых старых')}`
+          : `Дольше ${adminBoardStaleDays} дней на доске: ${n} — только такие объявления`;
       return;
     }
     if (adminTab === 'board' && adminBoardQuery) {
@@ -1391,6 +1445,23 @@ function renderAdminItems() {
           onclick: () => { adminBoardOdd = false; loadAdmin(); },
         }),
       ]));
+    } else if (adminBoardStale) {
+      // второй фильтр: действующие объявления, которые лежат на доске долго.
+      // Возраст считаем сами по published_at — сервер отдаёт строки целиком
+      const oldest = adminItems.reduce((m, l) => Math.max(m, daysOnBoard(l) ?? 0), 0);
+      const staleTotal = Math.max(adminBoardStaleCount, adminItems.length);
+      listEl.append(el('div', { class: 'admin-search' }, [
+        el('span', {
+          class: 'admin-contact',
+          text: `Показаны только объявления, которые лежат на доске больше ${adminBoardStaleDays} ${plural(adminBoardStaleDays, 'дня', 'дней', 'дней')} (не в архиве): ${adminItems.length}` +
+            (staleTotal > adminItems.length ? ` из ${staleTotal}, самые старые сверху` : '') +
+            (oldest > 0 ? `, самое старое — ${oldest} ${plural(oldest, 'день', 'дня', 'дней')} на доске` : '') + '.',
+        }),
+        el('button', {
+          class: 'btn btn-ink btn-sm', type: 'button', text: 'показать всю доску',
+          onclick: () => { adminBoardStale = false; loadAdmin(); },
+        }),
+      ]));
     } else {
       listEl.append(adminBoardSearch());
       // Экспорт заявок в таблицу. Что именно выгружать — выбирается рядом:
@@ -1449,13 +1520,37 @@ function renderAdminItems() {
             : null,
         ].filter(Boolean)));
       }
+      // Застаревшие: одной кнопкой их не убираем — это не ошибка парсера, а
+      // старые заявки, решение по каждой принимает человек
+      if (adminBoardStaleCount > 0) {
+        listEl.append(el('div', { class: 'admin-search' }, [
+          el('span', {
+            class: 'admin-contact',
+            text: `⏳ Больше ${adminBoardStaleDays} ${plural(adminBoardStaleDays, 'дня', 'дней', 'дней')} на доске: ${adminBoardStaleCount} ${plural(adminBoardStaleCount, 'объявление', 'объявления', 'объявлений')}` +
+              (adminBoardStaleOldest != null
+                ? `, самое старое — ${adminBoardStaleOldest} ${plural(adminBoardStaleOldest, 'день', 'дня', 'дней')}`
+                : ''),
+          }),
+          el('button', {
+            class: 'btn btn-ink btn-sm', type: 'button', text: 'показать старые',
+            title: `Показать только действующие объявления, которые лежат на доске больше ${adminBoardStaleDays} дней; архивные сюда не попадают`,
+            onclick: () => { adminBoardStale = true; adminBoardOdd = false; adminBoardQuery = ''; loadAdmin(); },
+          }),
+        ]));
+      }
     }
   }
   if (adminItems.length === 0) {
-    listEl.append(el('p', {
-      class: 'empty-note',
-      text: adminTab === 'pending' ? 'Очередь пуста. Новые заявки появятся здесь.' : 'На доске ничего нет.',
-    }));
+    // «На доске ничего нет» врало бы в режиме фильтра: доска полна, пуст
+    // именно отбор — говорим про отбор
+    const emptyText = adminTab === 'pending'
+      ? 'Очередь пуста. Новые заявки появятся здесь.'
+      : adminBoardOdd
+        ? 'Объявлений с аномальной датой выезда больше нет.'
+        : adminBoardStale
+          ? `Объявлений, которые лежат на доске больше ${adminBoardStaleDays} дней, нет.`
+          : 'На доске ничего нет.';
+    listEl.append(el('p', { class: 'empty-note', text: emptyText }));
   } else {
     for (const l of adminItems) listEl.append(adminCard(l, adminTab));
   }
@@ -3126,7 +3221,8 @@ async function renderAdminForum() {
 
 function switchAdminTab(tab) {
   adminTab = tab;
-  if (tab !== 'board') adminBoardOdd = false; // фильтр аномальных дат — только внутри доски
+  // оба фильтра доски — только внутри доски
+  if (tab !== 'board') { adminBoardOdd = false; adminBoardStale = false; }
   $('#admin-tab-pending').classList.toggle('on', tab === 'pending');
   $('#admin-tab-board').classList.toggle('on', tab === 'board');
   $('#admin-tab-chats').classList.toggle('on', tab === 'chats');

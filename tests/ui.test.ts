@@ -70,6 +70,8 @@ const server = {
   csvAuth: null as string | null, // пришёл ли ключ админки заголовком
   csvQuery: null as string | null, // какую область попросили: ?status=…
   boardOddGets: 0, // сколько раз доска запрашивала фильтр аномальных дат
+  boardStaleGets: 0, // сколько раз доска запрашивала фильтр «долго на доске»
+  staleTotalStub: 0, // >0 — сервер насчитал застаревших больше, чем влезает в список
   farArchivedStub: 0, // >0 — сервер говорит «все аномальные уже в архиве»
   matchHidden: [] as Array<{ key: string; label: string }>,
   autoStatsGets: 0,                 // сколько раз вкладка «итоги» спросила счётчики автоодобрения
@@ -240,19 +242,53 @@ function makeFetch(calls: string[]) {
           farCount: xs.filter((x) => x.status === 'published').length,
           farArchived: xs.filter((x) => x.status !== 'published').length,
         });
+        // второй признак подозрительной заявки (v0.4.84): лежит на доске
+        // (published, не архив) дольше 30 суток — правила как в src/store.ts
+        const STALE_DAYS = 30;
+        const ageDays = (x: Loose) => {
+          const iso = x.publishedAt || x.createdAt;
+          const t = iso ? new Date(String(iso)).getTime() : NaN;
+          return Number.isFinite(t) ? Math.floor((Date.now() - t) / 86400000) : null;
+        };
+        const isStale = (x: Loose) => x.status === 'published' && (ageDays(x) ?? -1) > STALE_DAYS;
+        const staleSplit = (xs: Loose[]) => ({
+          staleCount: xs.filter(isStale).length,
+          staleOldestDays: xs.reduce((m: number | null, x: Loose) => {
+            const d = isStale(x) ? ageDays(x) : null;
+            return d != null && (m == null || d > m) ? d : m;
+          }, null as number | null),
+          staleDays: STALE_DAYS,
+        });
         if (q.get('odd') === '1') {
           server.boardOddGets += 1;
           const oddItems = [listing(server.boardOver ?? {})].filter(isFar);
-          return { body: { items: oddItems, ...farSplit(oddItems) } };
+          return { body: { items: oddItems, ...farSplit(oddItems), ...staleSplit([listing(server.boardOver ?? {})]) } };
+        }
+        if (q.get('stale') === '1') {
+          server.boardStaleGets += 1;
+          const staleItems = [listing(server.boardOver ?? {})].filter(isStale);
+          const split = staleSplit(staleItems);
+          return {
+            body: {
+              items: staleItems,
+              ...farSplit([listing(server.boardOver ?? {})]),
+              ...split,
+              // сценарий «застаревших больше, чем 200 карточек списка»
+              ...(server.staleTotalStub ? { staleCount: server.staleTotalStub } : {}),
+            },
+          };
         }
         const items = [listing(server.boardOver ?? {})];
         const far = farSplit(items.filter(isFar));
+        const staleAll = staleSplit(items);
         return {
           body: {
             items,
             // farArchivedStub — сценарий «все аномальные уже в архиве»
             farCount: server.farArchivedStub ? 0 : far.farCount,
             farArchived: server.farArchivedStub || far.farArchived,
+            ...staleAll,
+            ...(server.staleTotalStub ? { staleCount: server.staleTotalStub } : {}),
           },
         };
       }
@@ -824,6 +860,30 @@ describe('CSS строки', () => {
     expect(cssSource).toMatch(/\.row-side a, \.row-side button \{[^}]*z-index: 1/);
   });
 
+  it('стрелка между городами центрируется по вертикали, а не стоит на базовой линии', () => {
+    // жалоба владельца: «иногда стрелка между городами не по центру по
+    // вертикали». Причина — инлайн-поток: на телефоне плашка типа
+    // (vertical-align: 3px) поднимала строку, и «→» съезжала вниз; в длинных
+    // названиях городов строка переносилась, и стрелка оказывалась не по
+    // центру строки. Лечится флексом: города и стрелка — элементы строки,
+    // align-items: center центрирует их друг относительно друга.
+    const routeRule = /\.route-line \{[^}]*\}/.exec(cssSource)![0];
+    expect(routeRule).toMatch(/display: flex;/);
+    expect(routeRule).toMatch(/align-items: center;/);
+    const arrowRule = /\.route-line \.r-arrow \{[^}]*\}/.exec(cssSource)![0];
+    expect(arrowRule, 'стрелка в строке доски').toMatch(/align-items: center;/);
+    const dRouteRule = /\.d-route \{[^}]*\}/.exec(cssSource)![0];
+    expect(dRouteRule, 'заголовок карточки').toMatch(/display: flex;/);
+    expect(dRouteRule).toMatch(/align-items: center;/);
+    expect(/\.d-route \.r-arrow \{[^}]*\}/.exec(cssSource)![0]).toMatch(/align-items: center;/);
+    // мобильная плашка больше не поднимает строку маршрута
+    const stampRule = /\.route-line \.stamp-route \{[^}]*\}/.exec(cssSource)![0];
+    expect(stampRule).toContain('display: inline-block;');
+    expect(stampRule).not.toMatch(/vertical-align/);
+    // админская карточка была флексом и раньше — правило не потерялось
+    expect(cssSource).toMatch(/\.admin-card \.route-line \{ display: flex; align-items: center;/);
+  });
+
   it('строки вне экрана не перерисовываются, нажатие подсвечивается сразу', () => {
     expect(cssSource).toMatch(/\.row \{[^}]*content-visibility: auto/);
     expect(cssSource).toMatch(/\.row \{[^}]*contain-intrinsic-size/);
@@ -1281,6 +1341,146 @@ describe('админка', () => {
     server.farArchivedStub = 0;
     server.boardOver = null;
     // возвращаем вкладку «на модерации» — следующие тесты ждут её
+    byId('admin-tab-pending').click();
+    await settle(80);
+  });
+
+  /* --- второй признак подозрительной заявки: долго лежит на доске (v0.4.84) --- */
+
+  /** «N день/дня/дней» — как plural() в app.js, чтобы тест не зависел от даты. */
+  const ruDays = (n: number) => {
+    const m10 = n % 10;
+    const m100 = n % 100;
+    if (m10 === 1 && m100 !== 11) return `${n} день`;
+    if (m10 >= 2 && m10 <= 4 && (m100 < 10 || m100 >= 20)) return `${n} дня`;
+    return `${n} дней`;
+  };
+  const boardBtn = (t: string) => Array.from(win.document.querySelectorAll('#admin-list button'))
+    .find((b) => b.textContent === t) as HTMLButtonElement | undefined;
+  const boardText = () => win.document.querySelector('#admin-list')?.textContent ?? '';
+  /** Плашка «⏳ На доске N дней» — среди предупреждений карточки. */
+  const staleNote = () => (Array.from(win.document.querySelectorAll('#admin-list .dup-suspect')) as HTMLElement[])
+    .find((n) => (n.textContent ?? '').startsWith('⏳ На доске')) as HTMLElement | undefined;
+
+  it('вкладка «доска»: «показать старые» — заявки, которые лежат на доске больше 30 дней', async () => {
+    // возраст считаем от published_at фикстуры (2026-09-10): тест не должен
+    // зависеть от того, в какой день его гоняют
+    const days = Math.floor((Date.now() - new Date('2026-09-10T08:05:00.000Z').getTime()) / 86400000);
+    expect(days, 'фикстура действительно застаревшая').toBeGreaterThan(30);
+    byId('admin-tab-board').click();
+    await settle(80);
+    // строка-предупреждение: число и возраст самого старого — с сервера (COUNT)
+    expect(boardText()).toContain(`⏳ Больше 30 дней на доске: 1 объявление, самое старое — ${ruDays(days)}`);
+    // на полной доске плашки «⏳ На доске N дней» нет: она легла бы на каждую
+    // вторую карточку и перестала бы что-то значить — возраст виден в фильтре
+    expect(staleNote(), 'плашка только внутри фильтра').toBeUndefined();
+    const show = boardBtn('показать старые');
+    expect(show, 'кнопка фильтра «долго на доске»').toBeTruthy();
+    const stale0 = server.boardStaleGets;
+    show!.click();
+    await settle(80);
+    expect(server.boardStaleGets, 'доска перезапрошена с серверным фильтром').toBe(stale0 + 1);
+    expect(calls.filter((c) => c.includes('tab=board') && c.includes('stale=1')).length).toBeGreaterThan(0);
+    expect(text('admin-count')).toContain('Дольше 30 дней на доске: 1 — только такие объявления');
+    expect(boardText()).toContain('Показаны только объявления, которые лежат на доске больше 30 дней (не в архиве): 1');
+    expect(boardText()).toContain(`самое старое — ${ruDays(days)} на доске`);
+    // на карточке — возраст и почему заявка до сих пор не в архиве
+    const note = staleNote();
+    expect(note, 'плашка «на доске N дней»').toBeTruthy();
+    expect(note!.textContent).toContain(`⏳ На доске ${ruDays(days)}.`);
+    expect(note!.textContent, 'выезд 2030-05-20 — дата впереди').toContain('дата впереди');
+    // «убрать все такие с доски» относится только к аномальным датам: одной
+    // кнопкой старые заявки не выметают — по каждой решает человек
+    expect(boardBtn('убрать все такие с доски')).toBeUndefined();
+    expect(boardBtn('показать всю доску'), 'возврат одной кнопкой').toBeTruthy();
+    boardBtn('показать всю доску')!.click();
+    await settle(80);
+    expect(text('admin-count')).toContain('На доске:');
+    expect(boardText()).not.toContain('Показаны только объявления');
+    expect(boardText(), 'строка-предупреждение вернулась').toContain('⏳ Больше 30 дней на доске');
+    byId('admin-tab-pending').click();
+    await settle(80);
+  });
+
+  it('в фильтре «старые» карточка говорит, почему заявка до сих пор не в архиве', async () => {
+    const iso = (d: number) => new Date(Date.now() - d * 86400000).toISOString();
+    const scenarios: Array<[Loose, string]> = [
+      // дата выезда прошла, а заявка на доске — значит ночной cron не сработал
+      [{ publishedAt: iso(50), createdAt: iso(50), departureDate: iso(3).slice(0, 10), recurring: null },
+        'должна была уйти в архив ночным cron'],
+      // даты нет: такие не уходят в архив сами
+      [{ publishedAt: iso(40), createdAt: iso(40), departureDate: null, recurring: null },
+        'Дата выезда не указана'],
+      // регулярный рейс живёт дольше одной даты
+      [{ publishedAt: iso(35), createdAt: iso(35), departureDate: null, recurring: 'каждый четверг' },
+        'Регулярный рейс'],
+    ];
+    byId('admin-tab-board').click();
+    await settle(80);
+    for (const [over, want] of scenarios) {
+      server.boardOver = over;
+      boardBtn('показать всю доску')?.click(); // сбросить фильтр прошлого сценария
+      await settle(70);
+      boardBtn('показать старые')!.click();
+      await settle(70);
+      const note = staleNote();
+      expect(note, `плашка для сценария «${want}»`).toBeTruthy();
+      expect(note!.textContent).toContain(want);
+      expect(note!.textContent, 'возраст показан и здесь').toMatch(/⏳ На доске \d+ (день|дня|дней)\./);
+    }
+    server.boardOver = null;
+    boardBtn('показать всю доску')?.click();
+    await settle(70);
+    byId('admin-tab-pending').click();
+    await settle(80);
+  });
+
+  it('застаревших нет — строка про 30 дней не показывается', async () => {
+    // числа в админке не врут: нет таких заявок — нет и строки с нулями
+    const fresh = new Date(Date.now() - 2 * 86400000).toISOString();
+    server.boardOver = { publishedAt: fresh, createdAt: fresh };
+    byId('admin-tab-board').click();
+    await settle(80);
+    expect(boardText()).not.toContain('Больше 30 дней на доске');
+    expect(boardBtn('показать старые')).toBeUndefined();
+    // первый признак (аномальная дата выезда) живёт своей жизнью
+    expect(boardText()).toContain('⚠️ Подозрительно далёкая дата выезда');
+    expect(boardBtn('показать все такие')).toBeTruthy();
+    server.boardOver = null;
+    byId('admin-tab-pending').click();
+    await settle(80);
+  });
+
+  it('застаревших больше, чем влезает в список: число настоящее, а не длина списка', async () => {
+    // список доски ограничен 200 карточками, а COUNT на сервере знает правду:
+    // раньше счётчик вкладки показывал бы «200» при 412 застаревших
+    server.staleTotalStub = 412;
+    byId('admin-tab-board').click();
+    await settle(70);
+    expect(boardText()).toContain('⏳ Больше 30 дней на доске: 412 объявлений');
+    boardBtn('показать старые')!.click();
+    await settle(70);
+    expect(text('admin-count')).toContain('Дольше 30 дней на доске: 412 — показаны 1 самая старая');
+    expect(boardText()).toContain('1 из 412, самые старые сверху');
+    server.staleTotalStub = 0;
+    boardBtn('показать всю доску')!.click();
+    await settle(70);
+    byId('admin-tab-pending').click();
+    await settle(80);
+  });
+
+  it('фильтр «старые» не уползает на другие вкладки', async () => {
+    byId('admin-tab-board').click();
+    await settle(70);
+    boardBtn('показать старые')!.click();
+    await settle(70);
+    expect(text('admin-count')).toContain('Дольше 30 дней на доске');
+    byId('admin-tab-pending').click();
+    await settle(70);
+    byId('admin-tab-board').click();
+    await settle(70);
+    expect(text('admin-count'), 'вернулись к полной доске').toContain('На доске:');
+    expect(boardText()).not.toContain('Показаны только объявления');
     byId('admin-tab-pending').click();
     await settle(80);
   });
