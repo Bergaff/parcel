@@ -228,6 +228,36 @@ async function copyToClipboard(text) {
   }
 }
 
+/* Текст-объявление для пересылки — тот же шаблон, что в боте
+   (shareTextForListing в src/util.ts): паритет держит тест. */
+function shareTextFor(l) {
+  const who = l.type === 'offer' ? 'Водитель едет' : 'Ищу передачу';
+  let when = '';
+  if (l.departureDate) when = `, выезд ${fmtFullDate(l.departureDate)}`;
+  else if (l.recurring) when = `, регулярно (${l.recurring})`;
+  const desc = String(l.description || '').trim().replace(/\s+/g, ' ').slice(0, 100);
+  return `${who} ${l.fromCity} → ${l.toCity}${when}. ${desc ? desc + ' ' : ''}Подробности и контакт: ${shareUrlFor(l)}`;
+}
+
+/* «Поделиться»: системный шеринг телефона/браузера, а нет — текст со ссылкой
+   в буфер, чтобы вставить в свой чат одной операцией. */
+/** Поделиться: text — готовый текст (из data-share-text серверной карточки). */
+async function shareListing(l, text) {
+  text = text || shareTextFor(l);
+  if (navigator.share) {
+    try {
+      await navigator.share({ text });
+      return;
+    } catch { /* отменили или не дали — падаем в буфер */ }
+  }
+  const ok = await copyToClipboard(text);
+  if (ok) {
+    toast('Текст объявления со ссылкой скопирован — вставьте в свой чат.');
+    return;
+  }
+  window.prompt('Скопируйте текст объявления:', text);
+}
+
 async function copyListingLink(l) {
   const url = shareUrlFor(l);
   const ok = await copyToClipboard(url);
@@ -363,10 +393,17 @@ window.addEventListener('hashchange', route);
    страницы (/r/…, /routes, /gorod/…, /itogi) грузятся обычным переходом.
    Здесь же — кнопки, нарисованные сервером (data-report / data-copy). */
 document.addEventListener('click', (e) => {
-  const hit = e.target.closest ? e.target.closest('[data-report], [data-copy], a[href]') : null;
+  const hit = e.target.closest ? e.target.closest('[data-report], [data-copy], [data-share], a[href]') : null;
   if (!hit) return;
 
   if (hit.dataset && hit.dataset.report) { e.preventDefault(); openReport(hit.dataset.report); return; }
+  if (hit.dataset && hit.dataset.share) {
+    // серверная карточка: текст объявления лежит в атрибуте (объекта заявки
+    // в кэше может не быть — страницу открыли напрямую из поиска или Telegram)
+    e.preventDefault();
+    shareListing(listingCache.get(hit.dataset.share) || { id: hit.dataset.share }, hit.dataset.shareText || null);
+    return;
+  }
   if (hit.dataset && hit.dataset.copy) {
     e.preventDefault();
     copyListingLink(listingCache.get(hit.dataset.copy) || { id: hit.dataset.copy });
@@ -658,6 +695,28 @@ function renderDetail(l, meta) {
       href: `/item/${l.id}`,
       onclick: (e) => { e.preventDefault(); openReport(l.id); },
       text: 'пожаловаться',
+    })
+  );
+  // Подписка на направление: бот раз в неделю пришлёт новые заявки маршрута.
+  // Рычаг роста №2 — возвращает людей на сайт без поиска.
+  if (config.botUsername) {
+    actions.push(
+      el('a', {
+        class: 'btn btn-line btn-lg subscribe-link',
+        text: 'подписаться на направление',
+        title: 'Бот пришлёт новые заявки этого направления раз в неделю',
+        href: `https://t.me/${config.botUsername}?start=watch`,
+        target: '_blank',
+        rel: 'noopener',
+      })
+    );
+  }
+  actions.push(
+    el('button', {
+      class: 'btn btn-line btn-lg',
+      text: 'поделиться',
+      title: 'Отправить объявление в свой чат: системный шеринг или текст со ссылкой в буфер',
+      onclick: () => shareListing(l),
     })
   );
   actions.push(

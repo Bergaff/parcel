@@ -5,11 +5,13 @@ import { formatMatchDigest, pairListings } from './match';
 import {
   addReport, addWatcher, createListing, createListingSafe, findByIdPrefix, findRelated, getListingById, listForMatching,
   bumpForumStat, countPending, getSetting, listForumStats, listForumStatEvents, listingFlowCounts, listPending, listWatchers, markSeen, removeWatcher, saveMatchRun, searchByCity, setSeenListing, setSetting, getSeenListing, updateSourceOrigin, updateListingStatus,
+  watchRoute, unwatchRoute, listRouteWatchers, listWatchesForChat, listNewListingsForRoute, removeRouteWatcherChat, type RouteWatch,
 } from './store';
 import {
   admins, countryInsteadOfCity, countryNotCityMessage, dedupeDescription, escapeHtml, isRussianCity,
   mskTodayIso, normalizeContacts,
   normalizeTelegram, rateLimit, sanitizeContact, sanitizeText, tgLink, uniqueContacts,
+  shareTextForListing,
 } from './util';import { contactsInText } from './dedupe';
 
 import { aiExtractListing, type AiFields } from './ai';
@@ -78,6 +80,15 @@ function isAdminChat(env: Env, msg: TgMessage): boolean {
 
 async function sendText(env: Env, chatId: number, text: string, extra: Record<string, unknown> = {}): Promise<void> {
   await api(env, 'sendMessage', { chat_id: chatId, text, parse_mode: 'HTML', disable_web_page_preview: true, ...extra });
+}
+
+/** Отправка с чтением ответа Telegram: рассылкам важно знать, заблокирован ли
+ *  диалог (error_code 403) — иначе подписки мёртвых чатов копятся в базе. */
+async function sendTextChecked(env: Env, chatId: number, text: string): Promise<{ ok: boolean; code: number }> {
+  const json = (await api(env, 'sendMessage', {
+    chat_id: chatId, text, parse_mode: 'HTML', disable_web_page_preview: true,
+  })) as { ok?: boolean; error_code?: number } | null;
+  return { ok: json?.ok === true, code: Number(json?.error_code ?? 0) };
 }
 
 async function answerCallback(env: Env, id: string, text?: string): Promise<void> {
@@ -1021,6 +1032,17 @@ async function handlePrivateText(env: Env, msg: TgMessage): Promise<void> {
         // диплинк с сайта (t.me/bot?start=watch_<id>): человек попросил
         // сообщить, когда его заявку опубликуют. Отвечаем по делу, без простыни /help
         const deep = cmd === '/start' ? (parts[1] ?? '') : '';
+        if (deep === 'watch') {
+          // кнопка «подписаться на направление» на карточке сайта ведёт сюда
+          await sendText(env, chatId,
+            'Подписка на направление: пришлите команду <b>/watch</b> и два города — '
+            + 'например, <code>/watch Варшава Минск</code>. Раз в неделю (в понедельник) '
+            + 'я пришлю новые заявки этого направления, а ссылкой на доску можно '
+            + 'пользоваться сразу. Отписка — <code>/unwatch Варшава Минск</code>, '
+            + 'список подписок — <code>/watches</code>.');
+          await setWizard(env, chatId, null);
+          break;
+        }
         if (deep.startsWith('watch_')) {
           await handleWatchStart(env, chatId, deep.slice('watch_'.length));
           await setWizard(env, chatId, null);
@@ -1031,6 +1053,7 @@ async function handlePrivateText(env: Env, msg: TgMessage): Promise<void> {
           `Привет! Я бот доски попутных передач посылок.\n\n` +
           `• <b>/post</b>: разместить объявление\n` +
           `• <b>/поиск город</b>: заявки по городу — что везут и что нужно передать (город — по-русски)\n` +
+          `• <b>/watch Варшава Минск</b>: подписка на направление — по понедельникам пришлю новые заявки этого маршрута за неделю (<code>/watches</code> — список, <code>/unwatch Город Город</code> — отписка)\n` +
           `• <b>/репорт</b>: пожаловаться на объявление (номер или ссылка) или на что угодно другое\n` +
           `• <b>/связи номер</b>: встречные рейсы и похожие заявки — полезно владельцам чатов\n` +
           `• <b>/подбор</b> (для администратора): найти пары «водитель везёт» ↔ «нужно передать»; можно сузить городами и окном по датам: <code>/подбор Варшава Минск 7 дней</code>\n` +
@@ -1167,6 +1190,25 @@ async function handlePrivateText(env: Env, msg: TgMessage): Promise<void> {
       case '/итоги':
       case '/stats': {
         await cmdStats(env, msg, cmdText.split(/\s+/).slice(1).join(' '));
+        break;
+      }
+      case '/watch':
+      case '/следить':
+      case '/подписка': {
+        await cmdWatch(env, chatId, cmdText.split(/\s+/).slice(1).join(' '));
+        break;
+      }
+      case '/unwatch':
+      case '/отписка': {
+        await cmdUnwatch(env, chatId, cmdText.split(/\s+/).slice(1).join(' '));
+        break;
+      }
+      case '/watches':
+      case '/подписки': {
+        const list = await listWatchesForChat(env, String(chatId)).catch(() => [] as RouteWatch[]);
+        await sendText(env, chatId, list.length === 0
+          ? 'Подписок на направления нет. Оформить — <code>/watch Варшава Минск</code>.'
+          : `Ваши подписки (дайджест по понедельникам):\n${list.map((w) => `• ${escapeHtml(w.fromCity)} → ${escapeHtml(w.toCity)}`).join('\n')}\n\nОтписка — <code>/unwatch Город Город</code>.`);
         break;
       }
       default:
@@ -2196,12 +2238,19 @@ export async function notifyListingPublished(
     && listing.source === 'telegram' && listing.sourceChatId && Number(listing.sourceChatId) > 0) {
     chatIds.add(String(listing.sourceChatId));
   }
+  const authorChat = opts.notifyAuthor !== false
+    && listing.source === 'telegram' && listing.sourceChatId && Number(listing.sourceChatId) > 0
+    ? String(listing.sourceChatId)
+    : null;
   for (const chatId of chatIds) {
     try {
       await sendText(env, Number(chatId),
         `✅ <b>Ваша заявка опубликована на доске.</b>\n\n${formatListing(listing, '', 'chat')}`
         + (link ? `\n\n${link}` : '')
-        + '\n\nЕсли что-то поменялось — напишите мне, поправлю или сниму.');
+        + '\n\nЕсли что-то поменялось — напишите мне, поправлю или сниму.'
+        + (chatId === authorChat
+          ? '\n\nСледом пришлю готовый пост о заявке — перешлите его в свои чаты, так заявку увидят там, где вы договариваетесь обычно.'
+          : ''));
       // наблюдение одноразовое: снимаем только после успешной отправки
       await removeWatcher(env, listing.id, chatId).catch(() => undefined);
     } catch (e) {
@@ -2210,6 +2259,105 @@ export async function notifyListingPublished(
       console.error(`notify chat ${chatId} failed`, e);
     }
   }
+  // Рычаг роста №1 (14.12.2026): автору приходит готовый пост — переслать в
+  // свои чаты одной кнопкой. Только личный диалог: группы не спамятся.
+  if (authorChat && link) {
+    // текст уходит с parse_mode HTML: описание заявки может содержать <, > и &
+    await sendText(env, Number(authorChat), escapeHtml(shareTextForListing(listing, link)))
+      .catch((e) => console.error('share hint failed', e));
+  }
+}
+
+/** Пара городов из текста команды: «Варшава Минск», «Варшава → Минск»,
+ *  «Варшава - Минск». Возвращает нормализованные названия или null. */
+function watchPair(text: string): [string, string] | null {
+  const cleaned = text.replace(/→|->|—|-/g, ' ').replace(/\s+/g, ' ').trim();
+  const cities = findCities(cleaned).map((c) => c.city);
+  const uniq = cities.filter((c, i) => cities.indexOf(c) === i);
+  if (uniq.length < 2) return null;
+  return [uniq[0]!, uniq[1]!];
+}
+
+async function cmdWatch(env: Env, chatId: number, rest: string): Promise<void> {
+  const pair = watchPair(rest);
+  if (!pair) {
+    await sendText(env, chatId,
+      'Нужны два города из словаря доски: <code>/watch Варшава Минск</code> '
+      + '(можно со стрелкой: <code>/watch Варшава → Минск</code>). '
+      + 'Раз в неделю пришлю новые заявки этого направления.');
+    return;
+  }
+  const [from, to] = pair;
+  await watchRoute(env, String(chatId), from, to);
+  const site = (env.SITE_URL ?? '').replace(/\/$/, '');
+  const board = site ? `${site}/?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}` : '';
+  await sendText(env, chatId,
+    `Готово: подписка <b>${escapeHtml(from)} → ${escapeHtml(to)}</b>. По понедельникам пришлю новые заявки направления за неделю.`
+    + (board ? `\n\nДоска по направлению сразу: ${board}` : '')
+    + `\n\nОтписка — <code>/unwatch ${escapeHtml(from)} ${escapeHtml(to)}</code>.`);
+}
+
+async function cmdUnwatch(env: Env, chatId: number, rest: string): Promise<void> {
+  const pair = watchPair(rest);
+  if (!pair) {
+    await sendText(env, chatId, 'Формат: <code>/unwatch Варшава Минск</code>. Список подписок — <code>/watches</code>.');
+    return;
+  }
+  const [from, to] = pair;
+  const removed = await unwatchRoute(env, String(chatId), from, to);
+  await sendText(env, chatId, removed
+    ? `Снял подписку ${escapeHtml(from)} → ${escapeHtml(to)}.`
+    : `Подписки ${escapeHtml(from)} → ${escapeHtml(to)} не было. Список — <code>/watches</code>.`);
+}
+
+/** Еженедельный дайджест подписчикам направлений (cron, понедельник):
+ *  новые живые заявки за 7 дней по каждой подписке одним сообщением на чат.
+ *  Заблокировавший бота чат теряет подписки — рассылка в мёртвые диалоги
+ *  только копит ошибки. */
+export async function sendRouteDigests(env: Env, days = 7): Promise<{ chats: number; sent: number; dropped: number }> {
+  const watches = await listRouteWatchers(env);
+  const byChat = new Map<string, RouteWatch[]>();
+  for (const w of watches) byChat.set(w.chatId, [...(byChat.get(w.chatId) ?? []), w]);
+  const site = (env.SITE_URL ?? '').replace(/\/$/, '');
+  let sent = 0;
+  let dropped = 0;
+  for (const [chatId, list] of byChat) {
+    const blocks: string[] = [];
+    for (const w of list) {
+      const items = await listNewListingsForRoute(env, w.fromLc, w.toLc, days, 3).catch(() => [] as Listing[]);
+      if (items.length === 0) continue;
+      const lines = items.map((l) => {
+        const link = site ? `${site}/item/${encodeURIComponent(l.id)}` : l.id;
+        const date = l.departureDate ? `, выезд ${l.departureDate.slice(8, 10)}.${l.departureDate.slice(5, 7)}` : '';
+        return `— ${escapeHtml(l.type === 'offer' ? 'везёт' : 'ищу передачу')}${date}: ${link}`;
+      });
+      const board = site ? `${site}/?from=${encodeURIComponent(w.fromCity)}&to=${encodeURIComponent(w.toCity)}` : '';
+      blocks.push(
+        `<b>${escapeHtml(w.fromCity)} → ${escapeHtml(w.toCity)}</b>: ${items.length} ${items.length === 1 ? 'новая заявка' : items.length < 5 ? 'новые заявки' : 'новых заявок'} за неделю\n${lines.join('\n')}`
+        + (board ? `\nВсе по направлению: ${board}` : '')
+      );
+    }
+    if (blocks.length === 0) continue;
+    try {
+      const res = await sendTextChecked(env, Number(chatId),
+        `📬 <b>Дайджест направлений за неделю</b>\n\n${blocks.join('\n\n')}\n\nПодписки: /watches, отписка: /unwatch Город Город.`);
+      if (res.ok) {
+        sent += 1;
+        continue;
+      }
+      // 403 — человек заблокировал бота или удалил диалог: подписки мертвы.
+      // 400 (сломался текст) и 429 (флуд-лимит) подписки не снимают.
+      if (res.code === 403) {
+        await removeRouteWatcherChat(env, chatId).catch(() => undefined);
+        dropped += 1;
+      }
+      console.error(`route digest chat ${chatId} rejected`, res.code);
+    } catch (e) {
+      // сеть: подписки оставляем, дайджест придёт в следующий понедельник
+      console.error(`route digest chat ${chatId} failed`, e);
+    }
+  }
+  return { chats: byChat.size, sent, dropped };
 }
 
 /** Короткая заметка модератору: пришёл повтор, дубль не создан. */

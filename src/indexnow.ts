@@ -19,7 +19,8 @@
  */
 
 import type { Env } from './types';
-import { routeSlug } from './seo';
+import { routeSlug, citySlug } from './seo';
+import { carryPaths } from './carry-pages';
 
 /**
  * Минимальный образ fetch: в тестах удобно подделывать, а настоящий `fetch`
@@ -80,7 +81,23 @@ export function listingPaths(id: string, fromCity: string, toCity: string): stri
   const hasCities = fromCity.trim().length > 0 && toCity.trim().length > 0;
   const route = hasCities ? routeSlug(fromCity, toCity) : '';
   if (route && route !== '-') paths.push(`/r/${route}`);
+  // страницы городов меняются вместе с заявкой (списки «из города» и «в город»,
+  // счётчики, lastmod): без них краулер узнаёт об обновлении только по sitemap
+  if (hasCities) {
+    for (const city of [fromCity, toCity]) {
+      const slug = citySlug(city);
+      if (slug && slug !== '-') paths.push(`/gorod/${slug}`);
+    }
+  }
   return paths;
+}
+
+/** Страницы-каталоги, которые меняются вместе с доской: хаб «что передают»
+ *  и его категории. Рычаг роста №3 (14.12.2026): эти адреса приводят людей из
+ *  поиска и от ИИ-ассистентов (ChatGPT), а обновляются они на каждую новую
+ *  заявку — сообщаем IndexNow сразу, не дожидаясь планового обхода. */
+export function boardPaths(): string[] {
+  return carryPaths();
 }
 
 /** Положить адреса в очередь. Дубли гасятся первичным ключом. */

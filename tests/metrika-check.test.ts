@@ -237,7 +237,9 @@ describe('агрегаты сверки', () => {
 const base: AudienceStats = {
   days: 7, generatedAt: '2026-11-22T09:00:00Z', coveredDays: 7, avgUniques: 79, views: 595,
   rawViews: 21881, uniquesSum: 496, pagesPerVisitor: '1,2', botsFiltered: 21286,
-  autoViews: 0, autoVisitors: 0,
+  autoViews: 0, autoVisitors: 0, countryCutViews: 0, countryCutVisitors: 0,
+    ghostViews: 0,
+    ghostVisitors: 0,
   daily: [{ day: '2026-11-21', uniques: 64, views: 79, bots: 2937, auto: 0 }],
   countries: [{ country: 'BY', views: 300, share: 50.4 }],
   dcViews: 12, ownViews: 0,

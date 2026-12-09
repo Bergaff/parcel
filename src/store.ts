@@ -12,7 +12,7 @@ import { nextRecurringDate } from './parser';
 // с браузерными User-Agent без JavaScript.
 import { LIVE_JOIN } from './visit-stats';
 // IndexNow: очередь адресов на переиндексацию (см. src/indexnow.ts)
-import { listingPaths, queueListingChange, queuePaths } from './indexnow';
+import { boardPaths, listingPaths, queueListingChange, queuePaths } from './indexnow';
 
 /** Цепочка городов из колонки stops (JSON): битые/несогласованные данные
  *  лечатся обычной парой [from, to] — заявка не теряет маршрут. */
@@ -159,7 +159,8 @@ export async function createListing(
   // опубликовали (в том числе авто-публикация) — сообщаем поисковикам сразу,
   // не дожидаясь краулера; сбой очереди не должен ронять создание заявки
   if (status === 'published') {
-    await queuePaths(env, listingPaths(id, input.fromCity, input.toCity)).catch(() => undefined);
+    await queuePaths(env, [...listingPaths(id, input.fromCity, input.toCity), ...boardPaths()])
+      .catch(() => undefined);
   }
   // Счётчики автоодобрения (админка → «итоги»): сбой счёта не должен ронять
   // создание заявки — статистика важна меньше самой заявки.
@@ -600,6 +601,86 @@ export async function listAdminBoard(
               datetime(COALESCE(published_at, created_at)) DESC LIMIT ?`
   ).bind(...params, limit).all();
   return withHumanViews(env, ((res.results ?? []) as unknown as Array<Record<string, unknown>>).map(mapRow));
+}
+
+/* ----- подписка на направление: дайджест новых заявок раз в неделю ----- */
+
+let routeWatchersReady: Promise<void> | null = null;
+export function ensureRouteWatchers(env: Env): Promise<void> {
+  if (!routeWatchersReady) {
+    routeWatchersReady = (async () => {
+      await env.DB.prepare(
+        `CREATE TABLE IF NOT EXISTS route_watchers (
+           chat_id TEXT NOT NULL,
+           from_lc TEXT NOT NULL,
+           to_lc TEXT NOT NULL,
+           from_city TEXT NOT NULL,
+           to_city TEXT NOT NULL,
+           created_at TEXT NOT NULL,
+           PRIMARY KEY (chat_id, from_lc, to_lc))`
+      ).run();
+    })();
+    routeWatchersReady.catch(() => { routeWatchersReady = null; });
+  }
+  return routeWatchersReady;
+}
+
+/** Подписка на направление: города уже нормализованы вызывающим (бот). */
+export async function watchRoute(env: Env, chatId: string, from: string, to: string): Promise<void> {
+  await ensureRouteWatchers(env);
+  await env.DB.prepare(
+    `INSERT OR IGNORE INTO route_watchers (chat_id, from_lc, to_lc, from_city, to_city, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`
+  ).bind(chatId, from.toLowerCase(), to.toLowerCase(), from, to, new Date().toISOString()).run();
+}
+
+export async function unwatchRoute(env: Env, chatId: string, from: string, to: string): Promise<boolean> {
+  await ensureRouteWatchers(env);
+  const res = await env.DB.prepare(
+    'DELETE FROM route_watchers WHERE chat_id = ? AND from_lc = ? AND to_lc = ?'
+  ).bind(chatId, from.toLowerCase(), to.toLowerCase()).run();
+  return Number((res as { meta?: { changes?: number } }).meta?.changes ?? 0) > 0;
+}
+
+export interface RouteWatch { chatId: string; fromCity: string; toCity: string; fromLc: string; toLc: string }
+
+export async function listRouteWatchers(env: Env): Promise<RouteWatch[]> {
+  await ensureRouteWatchers(env);
+  const res = await env.DB.prepare(
+    'SELECT chat_id, from_lc, to_lc, from_city, to_city FROM route_watchers ORDER BY chat_id, from_lc, to_lc'
+  ).all();
+  return ((res.results ?? []) as unknown as Array<Record<string, unknown>>).map((r) => ({
+    chatId: String(r.chat_id),
+    fromLc: String(r.from_lc),
+    toLc: String(r.to_lc),
+    fromCity: String(r.from_city),
+    toCity: String(r.to_city),
+  }));
+}
+
+export async function listWatchesForChat(env: Env, chatId: string): Promise<RouteWatch[]> {
+  return (await listRouteWatchers(env)).filter((w) => w.chatId === chatId);
+}
+
+/** Бот заблокирован или чат удалён — подписки такого чата мертвы. */
+export async function removeRouteWatcherChat(env: Env, chatId: string): Promise<void> {
+  await ensureRouteWatchers(env);
+  await env.DB.prepare('DELETE FROM route_watchers WHERE chat_id = ?').bind(chatId).run();
+}
+
+/** Новые живые заявки направления за окно суток — тело еженедельного дайджеста. */
+export async function listNewListingsForRoute(
+  env: Env, fromLc: string, toLc: string, days = 7, limit = 3
+): Promise<Listing[]> {
+  const window = Math.max(1, Math.floor(days));
+  const res = await env.DB.prepare(
+    `SELECT * FROM listings
+      WHERE from_city_lc = ? AND to_city_lc = ? AND status = 'published'
+        AND datetime(COALESCE(published_at, created_at)) >= datetime('now', '-${window} days')
+      ORDER BY datetime(COALESCE(published_at, created_at)) DESC
+      LIMIT ?`
+  ).bind(fromLc, toLc, Math.min(10, Math.max(1, limit))).all();
+  return ((res.results ?? []) as unknown as Array<Record<string, unknown>>).map(mapRow);
 }
 
 /** «Просмотры карточек людьми» для медиакита — те же «люди», что в отчёте

@@ -7,10 +7,10 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { Env } from '../src/types';
-import { updateListing, updateListingStatus } from '../src/store';
+import { createListing, updateListing, updateListingStatus } from '../src/store';
 import {
-  flushIndexNow, generateKey, getIndexNowKey, KEY_LOCATION_PATH, listingPaths, queueListingChange,
-  queuePaths, submitBody, submitPaths, takeQueuedPaths, type FetchLike,
+  boardPaths, flushIndexNow, generateKey, getIndexNowKey, KEY_LOCATION_PATH, listingPaths,
+  queueListingChange, queuePaths, submitBody, submitPaths, takeQueuedPaths, type FetchLike,
 } from '../src/indexnow';
 
 interface Sent { endpoint: string; body: string }
@@ -78,17 +78,72 @@ function fakeEnv(opts: {
 }
 
 describe('адреса объявления', () => {
-  it('карточка и страница маршрута, id — в URL-виде', () => {
-    expect(listingPaths('a/b 1', 'Варшава', 'Минск')).toEqual(['/item/a%2Fb%201', '/r/varshava-minsk']);
+  it('карточка, страница маршрута и страницы городов, id — в URL-виде', () => {
+    expect(listingPaths('a/b 1', 'Варшава', 'Минск')).toEqual([
+      '/item/a%2Fb%201', '/r/varshava-minsk', '/gorod/varshava', '/gorod/minsk',
+    ]);
   });
 
   it('нет городов — только карточка, кривого маршрута не будет', () => {
     expect(listingPaths('id1', '', '')).toEqual(['/item/id1']);
   });
 
-  it('города не транслитерируются — мусорного /r/- в очереди не будет', () => {
+  it('города не транслитерируются — мусорного /r/- и /gorod/- в очереди не будет', () => {
     expect(listingPaths('id1', '???', '!!!')).toEqual(['/item/id1']);
     expect(listingPaths('id1', 'Варшава', '  ')).toEqual(['/item/id1']);
+  });
+
+  it('страницы городов меняются вместе с заявкой — поэтому они в очереди (0.4.86)', () => {
+    // список «из города» и «в город», счётчики и lastmod на /gorod/* обновляются
+    // на каждую публикацию; без них краулер узнаёт об этом только из sitemap
+    const paths = listingPaths('id2', 'Брест', 'Люблин');
+    expect(paths).toContain('/gorod/brest');
+    expect(paths).toContain('/gorod/lyublin');
+  });
+
+  it('очередь гасит дубли: один город в обе стороны — один адрес', async () => {
+    const { env, queue } = fakeEnv();
+    await queuePaths(env, listingPaths('id3', 'Минск', 'Минск'));
+    expect([...queue.keys()].filter((p) => p.startsWith('/gorod/'))).toEqual(['/gorod/minsk']);
+  });
+
+  it('каталог «что передают» сообщается вместе с заявкой', async () => {
+    expect(boardPaths()[0]).toBe('/peredat');
+    expect(boardPaths().length).toBeGreaterThan(3);
+    expect(boardPaths().every((p) => p.startsWith('/peredat'))).toBe(true);
+    const { env, queue } = fakeEnv();
+    await queuePaths(env, [...listingPaths('id4', 'Варшава', 'Минск'), ...boardPaths()]);
+    expect(queue.has('/peredat')).toBe(true);
+    expect(queue.has('/item/id4')).toBe(true);
+  });
+});
+
+describe('публикация новой заявки: каталог «что передают» тоже в очереди', () => {
+  it('createListing со статусом published ставит карточку, маршрут, города и /peredat', async () => {
+    const { env, queue } = fakeEnv({ row: { ...ROW, id: 'n1' } });
+    const l = await createListing(env, {
+      type: 'offer', fromCity: 'Брест', toCity: 'Люблин', departureDate: null, recurring: null,
+      description: 'везу документы', telegram: '@driver77', phone: null,
+      status: 'published', source: 'telegram', byAdmin: false,
+    } as never);
+    expect(l.status).toBe('published');
+    const paths = [...queue.keys()];
+    expect(paths.some((p) => p.startsWith('/item/')), 'карточка').toBe(true);
+    expect(paths).toContain('/r/brest-lyublin');
+    expect(paths).toContain('/gorod/brest');
+    expect(paths).toContain('/gorod/lyublin');
+    expect(paths, 'хаб «что передают» обновился вместе с доской').toContain('/peredat');
+    expect(paths.filter((p) => p === '/peredat')).toHaveLength(1);
+  });
+
+  it('заявка не опубликована — в очередь ничего не кладём', async () => {
+    const { env, queue } = fakeEnv({ row: { ...ROW, id: 'n2' } });
+    await createListing(env, {
+      type: 'request', fromCity: 'Минск', toCity: 'Рига', departureDate: null, recurring: null,
+      description: 'передам ключи', telegram: '@ivan', phone: null,
+      status: 'pending', source: 'telegram', byAdmin: false,
+    } as never);
+    expect(queue.size).toBe(0);
   });
 });
 
@@ -141,8 +196,8 @@ describe('очередь', () => {
 
   it('объявление по id: города берём из строки', async () => {
     const { env, queue } = fakeEnv({ listing: { id: 'x1', from_city: 'Минск', to_city: 'Брест' } });
-    expect(await queueListingChange(env, 'x1')).toBe(2);
-    expect([...queue.keys()]).toEqual(['/item/x1', '/r/minsk-brest']);
+    expect(await queueListingChange(env, 'x1')).toBe(4);
+    expect([...queue.keys()]).toEqual(['/item/x1', '/r/minsk-brest', '/gorod/minsk', '/gorod/brest']);
   });
 
   it('нет такого объявления — ничего не ставим', async () => {
@@ -262,29 +317,29 @@ const ROW = {
 describe('хуки в store: изменения объявления попадают в очередь', () => {
   const LISTING = { id: 'x1', from_city: 'Минск', to_city: 'Брест' };
 
-  it('публикация — карточка и страница маршрута', async () => {
+  it('публикация — карточка, страница маршрута и страницы городов', async () => {
     const { env, queue } = fakeEnv({ listing: LISTING });
     expect(await updateListingStatus(env, 'x1', 'published')).toBe(true);
-    expect([...queue.keys()]).toEqual(['/item/x1', '/r/minsk-brest']);
+    expect([...queue.keys()]).toEqual(['/item/x1', '/r/minsk-brest', '/gorod/minsk', '/gorod/brest']);
   });
 
   it('отклонение с причиной — тоже в очередь: страницу надо снять с индекса', async () => {
     const { env, queue } = fakeEnv({ listing: LISTING });
     expect(await updateListingStatus(env, 'x1', 'rejected', 'admin')).toBe(true);
-    expect([...queue.keys()]).toEqual(['/item/x1', '/r/minsk-brest']);
+    expect([...queue.keys()]).toEqual(['/item/x1', '/r/minsk-brest', '/gorod/minsk', '/gorod/brest']);
   });
 
   it('снятие с доски (expired) — очередь не пустая', async () => {
     const { env, queue } = fakeEnv({ listing: LISTING });
     expect(await updateListingStatus(env, 'x1', 'expired')).toBe(true);
-    expect(queue.size).toBe(2);
+    expect(queue.size).toBe(4);
   });
 
   it('правка объявления — города берём из обновлённой строки', async () => {
     const { env, queue } = fakeEnv({ row: { ...ROW, from_city: 'Гродно', to_city: 'Варшава' } });
     const updated = await updateListing(env, 'x1', { fromCity: 'Гродно', toCity: 'Варшава' });
     expect(updated?.fromCity).toBe('Гродно');
-    expect([...queue.keys()]).toEqual(['/item/x1', '/r/grodno-varshava']);
+    expect([...queue.keys()]).toEqual(['/item/x1', '/r/grodno-varshava', '/gorod/grodno', '/gorod/varshava']);
   });
 
   it('сбой очереди не роняет смену статуса', async () => {

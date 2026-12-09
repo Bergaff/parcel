@@ -574,6 +574,24 @@ describe('карта сайта', () => {
     expect(xml).not.toContain('keln-peterburg');
   });
 
+  it('покрытие /gorod/*: город с архивными заявками в карте, совсем пустой — нет (0.4.86)', async () => {
+    // рычаг роста №3: страниц городов в индексе мало, а словарь большой.
+    // Город, где заявки были, но все ушли в архив, страницу всё равно имеет
+    // (направления, соседние города) — пускаем в карту. Одна заявка в архиве —
+    // страница почти пустая, не пускаем.
+    db.cities = [
+      { city: 'Варшава', count: 6, active: 5, lastmod: '2026-09-17' },
+      { city: 'Брест', count: 3, active: 0, lastmod: '2026-09-10' },
+      { city: 'Лида', count: 1, active: 0, lastmod: '2026-09-01' },
+    ];
+    clearRouteIndexCache();
+    const xml = await buildRoutesSitemap(env, ORIGIN);
+    expect(xml).toContain(`${ORIGIN}/gorod/varshava`);
+    expect(xml).toContain(`${ORIGIN}/gorod/brest`);
+    expect(xml).toContain('<lastmod>2026-09-10</lastmod>');
+    expect(xml).not.toContain(`${ORIGIN}/gorod/lida`);
+  });
+
   it('карта объявлений берёт только видимые заявки', async () => {
     const xml = await buildItemsSitemap(env, ORIGIN);
     expect(xml).toContain(`${ORIGIN}/item/b5023c82-e043-4863-9fae-ee19a095f211`);

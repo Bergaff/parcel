@@ -696,7 +696,9 @@ async function routeIndex(env: Env, force = false): Promise<RouteIndex> {
   let pairs: RoutePair[] = [];
   let cities: CityStat[] = [];
   try {
-    [pairs, cities] = await Promise.all([listRoutePairs(env, 500), listCityStats(env, 300)]);
+    // покрытие /r/* и /gorod/* (рычаг роста №3): берём максимум, что даёт база
+    // — 1000 пар и 1000 городов; страницы живые, кэш индекса держит 10 минут
+    [pairs, cities] = await Promise.all([listRoutePairs(env, 1000), listCityStats(env, 1000)]);
   } catch (e) {
     console.error('route index: база недоступна', e);
   }
@@ -1385,8 +1387,12 @@ export async function buildRoutesSitemap(env: Env, origin: string): Promise<stri
     }));
   }
   for (const [slug, c] of idx.cityBySlug) {
-    // город без заявок в индекс не пускаем: страница была бы пустой
-    if (!c.stat || c.stat.active < 1) continue;
+    // Город совсем без заявок в индекс не пускаем: страница была бы пустой.
+    // А город, где заявки есть, но все в архиве (active = 0, count >= 2),
+    // в карту сайта попадает: на странице остаются направления и соседние
+    // города, и такие адреса как раз и нужны, чтобы /gorod/* рос в индексе
+    // (рычаг роста №3, 14.12.2026).
+    if (!c.stat || (c.stat.active < 1 && c.stat.count < 2)) continue;
     entries.push(urlEntry(`${origin}/gorod/${slug}`, {
       lastmod: c.stat.lastmod || undefined,
       changefreq: 'daily',

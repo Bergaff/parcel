@@ -13,7 +13,7 @@
  * иначе после гидрации контент «прыгал» бы.
  */
 import type { Env, Listing } from './types';
-import { escapeHtml, mskTodayIso, normalizeContacts, routeStops } from './util';
+import { escapeHtml, mskTodayIso, normalizeContacts, routeStops, shareTextForListing } from './util';
 import { agoText, fmtDateWithYear, fmtDayShort, fmtWeight, plural, MONTHS_SHORT, WEEKDAY_NAMES } from './format';
 import { headMeta, jsonLdAll } from './seo';
 import { AD_COOKIE_SENTENCE, adPrivacyBlock, adSlotsHtml } from './ads';
@@ -187,6 +187,8 @@ export interface DetailOptions {
   chatLinks?: Record<string, string>;
   /** соседние заявки того же маршрута */
   related?: Listing[];
+  /** юзернейм бота: с ним печатаем ссылку на подписку по направлению */
+  botUsername?: string | null;
 }
 
 /** Карточка объявления — та же разметка, что рисует renderDetail() в app.js. */
@@ -210,6 +212,13 @@ export function renderDetailHtml(l: Listing, opts: DetailOptions): string {
       ? `<a class="btn btn-ink btn-lg" href="${escapeHtml(contact.href)}" target="_blank" rel="noopener">${contact.kind === 'phone' ? 'позвонить' : 'написать'} ${escapeHtml(contact.label)}</a>`
       : null,
     `<button class="link-btn" type="button" data-report="${escapeHtml(l.id)}">пожаловаться</button>`,
+    // Рычаги роста №1 и №2 (0.4.86): подписка на направление и «поделиться» с
+    // готовым текстом. Текст печатаем в атрибут — серверная карточка не
+    // перерисовывается клиентом, а объекта заявки в listingCache может не быть.
+    opts.botUsername
+      ? `<a class="btn btn-line btn-lg subscribe-link" href="https://t.me/${escapeHtml(opts.botUsername)}?start=watch" target="_blank" rel="noopener">подписаться на направление</a>`
+      : null,
+    `<button class="btn btn-line btn-lg" type="button" data-share="${escapeHtml(l.id)}" data-share-text="${escapeHtml(shareTextForListing(l, `${opts.origin}/item/${encodeURIComponent(l.id)}`))}">поделиться</button>`,
     `<button class="btn btn-line btn-lg" type="button" data-copy="${escapeHtml(l.id)}">скопировать ссылку</button>`,
   ].filter(Boolean).join('\n      ');
 

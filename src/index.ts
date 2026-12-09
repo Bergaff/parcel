@@ -10,14 +10,15 @@ import { buildCarryHubPage, buildCarryPage, buildLlmsTxt, carryOgSpec, carryWord
 import { carryPaths, resolveCarryPage } from './carry-pages';
 import { checkMediaCredentials, gatherMediaStats, getCookie, isMediaAuthed, mediaCookieValue, renderLoginPage } from './mediakit';
 import {
-  confirmJsVisit, decodeExternalCounts, encodeExternalCounts, externalFor, gatherVisitStats, isTrackablePage,
+  confirmJsVisit, decodeExternalCounts, diagnoseCountryCohorts, encodeExternalCounts, externalFor,
+  flagGhostVisits, gatherVisitStats, isTrackablePage,
   METRIKA_CHECK_KEY, metrikaFlag, OWN_COOKIE, parseExternalCounts, pruneVisitStats, renderAudiencePage,
   setOwnVisitor, renderDailyCsv, trackPageView, trackItemView,
 } from './visit-stats';
 import { getIp, rateLimit, sanitizeCity, sanitizeText, escapeHtml, hasContactHint, isRussianCity, mskTodayIso, normalizeContacts, countryInsteadOfCity, countryNotCityMessage } from './util';
 import { groupDuplicates } from './dedupe';
 import { contactKeyOf, filterHiddenPairs, formatMatchDigest, listingSnapshot, loadHiddenContacts, pairListings, setHiddenContacts } from './match';
-import { forumReachStats, handleTelegramUpdate, notifyAdmins, notifyAdminsConflict, notifyAdminsDigest, notifyAdminsHiddenRequest, notifyAdminsReport, notifyListingPublished } from './telegram';
+import { forumReachStats, handleTelegramUpdate, notifyAdmins, notifyAdminsConflict, notifyAdminsDigest, notifyAdminsHiddenRequest, notifyAdminsReport, notifyListingPublished, sendRouteDigests } from './telegram';
 import { renderOgImage, renderRouteOg } from './og';
 import { cacheableStatus, edgeCache, edgeCacheControl, edgeCacheKey, edgeCacheTtl } from './edge-cache';
 import { METRIKA_SNIPPET } from './metrika';
@@ -812,8 +813,11 @@ app.get('/mediakit', async (c) => {
     const audience = await gatherVisitStats(c.env, days);
     // вторая цифра аудитории — из Яндекс.Метрики, вносит владелец в админке
     const external = decodeExternalCounts(await getSetting(c.env, METRIKA_CHECK_KEY).catch(() => null));
+    // диагностика когорт (рычаг №4): таблица признаков по странам. Сбой
+    // диагностики не должен ронять страницу — секция просто не печатается.
+    const cohorts = await diagnoseCountryCohorts(c.env, days).catch(() => []);
     return c.html(renderAudiencePage({
-      audience, board, ownExcluded: getCookie(c.req.raw, OWN_COOKIE) === '1',
+      audience, board, cohorts, ownExcluded: getCookie(c.req.raw, OWN_COOKIE) === '1',
       external: externalFor(external, days),
     }));
   } catch (e) {
@@ -1708,6 +1712,29 @@ const worker = {
       console.log('indexNow:', JSON.stringify({ sent }));
     } catch (e) {
       console.error('indexNow flush failed', e);
+    }
+
+    // Еженедельный дайджест подписчикам направлений (рычаг роста №2): раз в
+    // неделю, по понедельникам — cron ежедневный, поэтому день недели проверяем
+    // здесь. Окно 7 суток совпадает с периодичностью: заявка не повторяется и
+    // не теряется между запусками.
+    if (new Date().getUTCDay() === 1) {
+      try {
+        const digest = await sendRouteDigests(env, 7);
+        console.log('routeDigests:', JSON.stringify(digest));
+      } catch (e) {
+        console.error('route digests failed', e);
+      }
+    }
+
+    // дожим фильтра автоматов: ночная перепроверка «призрачных» визит-суток
+    // (много страниц, ни одной карточки, Метрика не загрузилась). Помеченное
+    // уходит в «Отсечено как браузерные автоматы» — в живых цифрах его нет.
+    try {
+      const ghost = await flagGhostVisits(env);
+      if (ghost.flagged > 0) console.log('ghostVisits:', JSON.stringify(ghost));
+    } catch (e) {
+      console.error('ghost visit recheck failed', e);
     }
 
     // сырая статистика аудитории живёт 90 дней — дальше удаляется

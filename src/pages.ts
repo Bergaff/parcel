@@ -308,7 +308,10 @@ export async function buildItemPage(
     robots: archived ? 'noindex, follow' : undefined,
     image: `${origin}/og/${encodeURIComponent(listing.id)}.png`,
     imageAlt: `${listing.fromCity} → ${listing.toCity}: ${listing.type === 'offer' ? 'водитель везёт' : 'нужно передать'}`,
-    detailHtml: renderDetailHtml(listing, { origin, routePath, cityPath: cityFromPath, chatLinks, related }),
+    detailHtml: renderDetailHtml(listing, {
+      origin, routePath, cityPath: cityFromPath, chatLinks, related,
+      botUsername: env.BOT_USERNAME ?? null,
+    }),
     detailData: publicListing(listing),
     jsonLd: [
       breadcrumbsLd(origin, [

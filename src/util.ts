@@ -290,6 +290,35 @@ export function normalizeContacts(
 /** Цепочка городов заявки: сохранённые промежуточные города либо обычная
  *  пара [fromCity, toCity]. Единая точка для поиска, подбора и отображения —
  *  «Минск … Варшава» рисуется, только когда городов больше двух. */
+const SHARE_MONTHS = ['янв', 'фев', 'мар', 'апр', 'мая', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
+
+/** Текст-объявление, готовый к пересылке: один шаблон на сайт (кнопка
+ *  «поделиться» в карточке) и бота (сообщение автору после публикации).
+ *  Рычаг роста №1 (решение 14.12.2026): автору должно быть легко засеять
+ *  заявку в свои чаты — каждая пересылка приводит людей на карточку. */
+export function shareTextForListing(
+  l: {
+    type: string;
+    fromCity: string;
+    toCity: string;
+    departureDate?: string | null;
+    recurring?: string | null;
+    description?: string | null;
+  },
+  link: string
+): string {
+  const who = l.type === 'offer' ? 'Водитель едет' : 'Ищу передачу';
+  let when = '';
+  if (l.departureDate) {
+    const d = new Date(`${l.departureDate}T00:00:00`);
+    if (!Number.isNaN(d.getTime())) when = `, выезд ${d.getDate()} ${SHARE_MONTHS[d.getMonth()]} ${d.getFullYear()}`;
+  } else if (l.recurring) {
+    when = `, регулярно (${l.recurring})`;
+  }
+  const desc = (l.description ?? '').trim().replace(/\s+/g, ' ').slice(0, 100);
+  return `${who} ${l.fromCity} → ${l.toCity}${when}. ${desc ? `${desc} ` : ''}Подробности и контакт: ${link}`;
+}
+
 export function routeStops(l: { fromCity: string; toCity: string; stops?: string[] | null }): string[] {
   const stops = Array.isArray(l.stops) ? l.stops.filter((c) => typeof c === 'string' && c.trim()) : [];
   return stops.length >= 2 ? stops : [l.fromCity, l.toCity];

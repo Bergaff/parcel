@@ -482,6 +482,11 @@ const Sqlite = (typeof (process as { getBuiltinModule?: (id: string) => unknown 
 
 /** Схема — дословно как в ensureStatTables (src/visit-stats.ts). */
 const SQLITE_SCHEMA = `
+CREATE TABLE stat_views (id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts TEXT NOT NULL, day TEXT NOT NULL, vid TEXT NOT NULL, kind TEXT NOT NULL,
+  bot INTEGER NOT NULL DEFAULT 0, country TEXT, device TEXT, os TEXT,
+  dc INTEGER NOT NULL DEFAULT 0, ref_group TEXT, ref_host TEXT);
+CREATE TABLE stat_own (vid TEXT PRIMARY KEY, added_at TEXT NOT NULL);
 CREATE TABLE stat_js (day TEXT NOT NULL, vid TEXT NOT NULL, PRIMARY KEY (day, vid));
 CREATE TABLE stat_js_flags (day TEXT NOT NULL, vid TEXT NOT NULL, score INTEGER NOT NULL DEFAULT 0,
   flags TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL, PRIMARY KEY (day, vid));

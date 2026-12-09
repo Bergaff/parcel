@@ -13,10 +13,12 @@ import { describe, expect, it } from 'vitest';
 
 import type { Env } from '../src/types';
 import {
-  AUTO_SCORE, confirmJsVisit, gatherVisitStats, renderAudiencePage, renderDailyCsv,
-  scoreClientSignals, type AudienceStats,
+  AUTO_SCORE, COHORT_MIN_VISITORS, confirmJsVisit, diagnoseCountryCohorts, flagGhostVisits,
+  GHOST_FLAG, GHOST_MIN_VIEWS, gatherVisitStats, renderAudiencePage, renderDailyCsv,
+  scoreClientSignals, type AudienceStats, type CountryCohort,
 } from '../src/visit-stats';
 import { gatherMediaStats } from '../src/mediakit';
+import { countHumanItemViews, listMostViewed } from '../src/store';
 
 const WIN_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 const IPHONE_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
@@ -214,12 +216,343 @@ describe('живые агрегаты режут автоматов', () => {
   });
 });
 
+/* ---------- срез по списку стран: Китай не живой (решение 14.12.2026) ---------- */
+
+type SqliteDb = {
+  exec(sql: string): void;
+  prepare(sql: string): {
+    all(...p: unknown[]): Array<Record<string, unknown>>;
+    get(...p: unknown[]): Record<string, unknown> | undefined;
+    run(...p: unknown[]): void;
+  };
+};
+/* Через process.getBuiltinModule: vite не резолвит import('node:sqlite'). */
+const Sqlite = (typeof (process as { getBuiltinModule?: (id: string) => unknown }).getBuiltinModule === 'function'
+  ? ((process as unknown as { getBuiltinModule: (id: string) => unknown }).getBuiltinModule('node:sqlite') as
+      { DatabaseSync?: new (p: string) => SqliteDb } | undefined)
+  : undefined)?.DatabaseSync ?? null;
+
+/** Схема — дословно как в ensureStatTables (src/visit-stats.ts). */
+const SCHEMA = `
+CREATE TABLE stat_views (id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts TEXT NOT NULL, day TEXT NOT NULL, vid TEXT NOT NULL, kind TEXT NOT NULL,
+  bot INTEGER NOT NULL DEFAULT 0, country TEXT, device TEXT, os TEXT,
+  dc INTEGER NOT NULL DEFAULT 0, ref_group TEXT, ref_host TEXT);
+CREATE TABLE stat_js (day TEXT NOT NULL, vid TEXT NOT NULL, PRIMARY KEY (day, vid));
+CREATE TABLE stat_js_flags (day TEXT NOT NULL, vid TEXT NOT NULL, score INTEGER NOT NULL DEFAULT 0,
+  flags TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL, PRIMARY KEY (day, vid));
+CREATE TABLE stat_js_ym (day TEXT NOT NULL, vid TEXT NOT NULL, ok INTEGER NOT NULL,
+  updated_at TEXT NOT NULL, PRIMARY KEY (day, vid));
+CREATE TABLE stat_item_views (day TEXT NOT NULL, listing_id TEXT NOT NULL, vid TEXT NOT NULL,
+  bot INTEGER NOT NULL DEFAULT 0, own INTEGER NOT NULL DEFAULT 0, ts TEXT NOT NULL,
+  PRIMARY KEY (day, listing_id, vid));
+CREATE TABLE stat_bot_chats (chat_id TEXT PRIMARY KEY, last_seen TEXT NOT NULL);
+CREATE TABLE stat_own (vid TEXT PRIMARY KEY, added_at TEXT NOT NULL);
+CREATE TABLE listings (id TEXT PRIMARY KEY, type TEXT, from_city TEXT, to_city TEXT, stops TEXT,
+  status TEXT, departure_date TEXT, recurring TEXT, description TEXT, source TEXT,
+  created_at TEXT, published_at TEXT, views INTEGER, by_admin INTEGER, hidden INTEGER)`;
+
+function cutEnv() {
+  const db = new Sqlite!(':memory:');
+  db.exec(SCHEMA);
+  const make = (sql: string) => {
+    const st = {
+      params: [] as unknown[],
+      bind(...p: unknown[]) { st.params = p; return st; },
+      async all() { return { results: db.prepare(sql).all(...st.params) }; },
+      async first() { return db.prepare(sql).get(...st.params) ?? null; },
+      async run() { db.prepare(sql).run(...st.params); return { meta: { changes: 1 } }; },
+    };
+    return st;
+  };
+  const batch = async (stmts: Array<{ run: () => Promise<unknown> }>) =>
+    Promise.all(stmts.map((x) => x.run()));
+  const day = new Date().toISOString().slice(0, 10);
+  const ts = new Date().toISOString();
+  // listMostViewed джойнит listings: без строки объявления отчёт пуст
+  db.prepare(`INSERT INTO listings (id, type, from_city, to_city, stops, status, description, source,
+                                    created_at, published_at, views, by_admin, hidden)
+              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+    .run('l1', 'offer', 'Варшава', 'Минск', '[]', 'published', 'везу', 'telegram', ts, ts, 0, 0, 0);
+  /** Просмотр страницы + маячок (живой кандидат) указанной страной. */
+  const visit = (vid: string, country: string | null) => {
+    db.prepare('INSERT INTO stat_views (ts, day, vid, kind, bot, country) VALUES (?,?,?,?,?,?)')
+      .run(ts, day, vid, 'item', 0, country);
+    db.prepare('INSERT INTO stat_js (day, vid) VALUES (?,?)').run(day, vid);
+  };
+  /** Несколько просмотров страниц одного посетителя за сутки. */
+  const pageViews = (vid: string, country: string | null, n: number) => {
+    for (let i = 0; i < n; i += 1) {
+      db.prepare('INSERT INTO stat_views (ts, day, vid, kind, bot, country) VALUES (?,?,?,?,?,?)')
+        .run(ts, day, vid, i === 0 ? 'home' : 'route', 0, country);
+    }
+    db.prepare('INSERT INTO stat_js (day, vid) VALUES (?,?)').run(day, vid);
+  };
+  /** Показание прибора Яндекс.Метрики: загрузилась (ok=1) или нет (ok=0). */
+  const ym = (vid: string, ok: 0 | 1) =>
+    db.prepare('INSERT INTO stat_js_ym (day, vid, ok, updated_at) VALUES (?,?,?,?)')
+      .run(day, vid, ok, ts);
+  /** Робот с браузерным User-Agent: маячка нет, в живые не попадает. */
+  const rawView = (vid: string, country: string | null) =>
+    db.prepare('INSERT INTO stat_views (ts, day, vid, kind, bot, country) VALUES (?,?,?,?,?,?)')
+      .run(ts, day, vid, 'item', 0, country);
+  const markOwn = (vid: string) =>
+    db.prepare('INSERT INTO stat_own (vid, added_at) VALUES (?,?)').run(vid, ts);
+  const itemView = (vid: string, listing = 'l1') =>
+    db.prepare('INSERT INTO stat_item_views (day, listing_id, vid, bot, own, ts) VALUES (?,?,?,?,?,?)')
+      .run(day, listing, vid, 0, 0, ts);
+  return {
+    db, env: { DB: { prepare: make, batch } } as unknown as Env,
+    day, visit, pageViews, itemView, ym, rawView, markOwn,
+  };
+}
+
+describe.skipIf(!Sqlite)('срез по списку стран (EXCLUDED_COUNTRIES) — на настоящем SQLite', () => {
+  it('китайская когорта не живая: uniques, география, просмотры карточек — без неё', async () => {
+    const { env, visit, itemView } = cutEnv();
+    visit('by1', 'BY');
+    visit('cn1', 'CN');
+    visit('cn2', 'CN');
+    itemView('by1'); itemView('cn1'); itemView('cn2');
+    const stats = await gatherVisitStats(env, 7);
+    expect(stats.uniquesSum, 'живой — только BY').toBe(1);
+    expect(stats.views).toBe(1);
+    expect(stats.countryCutViews, 'срез раскрыт числом').toBe(2);
+    expect(stats.countryCutVisitors).toBe(2);
+    expect(stats.countries.map((c) => c.country), 'Китая в географии нет').toEqual(['BY']);
+    expect(await countHumanItemViews(env, 30), 'просмотры карточек людьми — без когорты').toBe(1);
+    const top = await listMostViewed(env, 10);
+    expect(top[0]!.views).toBe(1);
+  });
+
+  it('автомат, срезанный сигналами, не дублируется во второй сноске', async () => {
+    const { env, db, day, visit } = cutEnv();
+    visit('cn-farm', 'CN');
+    db.prepare('INSERT INTO stat_js_flags (day, vid, score, flags, updated_at) VALUES (?,?,?,?,?)')
+      .run(day, 'cn-farm', 4, 'webdriver', new Date().toISOString());
+    const stats = await gatherVisitStats(env, 7);
+    expect(stats.autoViews, 'считается как автомат').toBe(1);
+    expect(stats.countryCutViews, 'дважды не срезано').toBe(0);
+    expect(stats.uniquesSum).toBe(0);
+  });
+
+  it('сноска на странице говорит, кто и почему срезан', async () => {
+    const html = renderAudiencePage({
+      audience: { ...audience, countryCutViews: 238, countryCutVisitors: 141 },
+      board: null,
+    });
+    expect(html).toContain('Отсечено решением владельца (14.12.2026)');
+    expect(html).toContain('CN');
+    expect(html).toContain('238');
+    expect(html, 'методика объясняет правило').toContain('EXCLUDED_COUNTRIES');
+  });
+
+  it('страны вне списка не страдают', async () => {
+    const { env, visit } = cutEnv();
+    for (const c of ['BY', 'PL', 'DE', 'US', 'CN']) visit(`v-${c}`, c);
+    const stats = await gatherVisitStats(env, 7);
+    expect(stats.uniquesSum).toBe(4);
+    expect(stats.countryCutViews).toBe(1);
+  });
+});
+
+/* ---------- дожим фильтра автоматов (рычаг №4, 0.4.86) ---------- */
+
+describe('часовой пояс против страны: новый сигнал проверки', () => {
+  // tzo — как его отдаёт браузер: Date.getTimezoneOffset(), восток — минус
+  const sig = (tzo: number, country: string | null) =>
+    scoreClientSignals(JSON.stringify({ w: 1366, h: 768, dpr: 1, cores: 8, lang: 'ru', langs: 2, touch: 0, plat: 'Win32', tzo }), WIN_UA, country);
+
+  it('китайский пояс у белорусского IP — +2 балла и флаг tz-country', () => {
+    const r = sig(-480, 'BY');
+    expect(r.flags).toContain('tz-country');
+    expect(r.score).toBe(2);
+    expect(r.score, 'один промах живого человека не отсекает').toBeLessThan(AUTO_SCORE);
+  });
+
+  it('правдоподобный пояс не наказывает', () => {
+    expect(sig(-180, 'BY').flags).not.toContain('tz-country');
+    expect(sig(-480, 'CN').flags, 'китайцу в Китае пояс положен').not.toContain('tz-country');
+    expect(sig(-60, 'PL').flags).not.toContain('tz-country');
+    expect(sig(-120, 'PL').flags, 'летнее время тоже правдоподобно').not.toContain('tz-country');
+    expect(sig(-60, 'FR').flags, 'метрополия').not.toContain('tz-country');
+    expect(sig(180, 'FR').flags, 'заморская территория Франции').not.toContain('tz-country');
+  });
+
+  it('стран с большим разбросом поясов в списке нет', () => {
+    expect(sig(420, 'RU').flags, 'Россия: промах слишком вероятен и у людей').not.toContain('tz-country');
+    expect(sig(-330, 'KZ').flags).not.toContain('tz-country');
+    expect(sig(-600, 'AU').flags).not.toContain('tz-country');
+  });
+
+  it('в паре с ещё одним сигналом когорта отсекается', () => {
+    const both = scoreClientSignals(
+      JSON.stringify({ w: 1366, h: 768, dpr: 1, cores: 8, lang: '', langs: 2, touch: 0, plat: 'Win32', tzo: -480 }),
+      WIN_UA, 'BY'
+    );
+    expect(both.flags).toEqual(expect.arrayContaining(['lang', 'tz-country']));
+    expect(both.score).toBeGreaterThanOrEqual(AUTO_SCORE);
+  });
+});
+
+describe.skipIf(!Sqlite)('ночная перепроверка «призрачных» визит-суток', () => {
+  it('много страниц, ни одной карточки, Метрика не загрузилась — помечается', async () => {
+    const h = cutEnv();
+    h.pageViews('farm1', 'BY', GHOST_MIN_VIEWS);
+    const res = await flagGhostVisits(h.env);
+    expect(res.flagged).toBe(1);
+    expect(res.views, 'число срезанных просмотров возвращается для лога cron').toBe(GHOST_MIN_VIEWS);
+    const flagged = h.db.prepare('SELECT day, score, flags FROM stat_js_flags WHERE vid = ?').get('farm1') as
+      { day: string; score: number; flags: string };
+    expect(flagged.day).toBe(h.day);
+    expect(flagged.score, 'порог тот же, что у проверки сигналами').toBe(AUTO_SCORE);
+    expect(flagged.flags).toContain(GHOST_FLAG);
+  });
+
+  it('живой человек не помечается: карточка, Метрика, мало страниц, владелец, робот', async () => {
+    const h = cutEnv();
+    h.pageViews('human', 'BY', GHOST_MIN_VIEWS); h.itemView('human');       // открыл карточку
+    h.pageViews('blocker', 'PL', 3); h.ym('blocker', 0);                    // блокировщик и три страницы
+    h.pageViews('fewpages', 'DE', GHOST_MIN_VIEWS - 1);                     // страниц мало
+    h.pageViews('own', 'BY', GHOST_MIN_VIEWS); h.markOwn('own');            // владелец
+    h.rawView('nobeacon', 'BY');                                            // без маячка — и так не живой
+    const res = await flagGhostVisits(h.env);
+    expect(res.flagged).toBe(0);
+    const all = h.db.prepare('SELECT vid FROM stat_js_flags').all();
+    expect(all).toEqual([]);
+  });
+
+  it('Метрика загрузилась — человек: даже глубокое листание без карточек не режем', async () => {
+    const h = cutEnv();
+    h.pageViews('reader', 'BY', GHOST_MIN_VIEWS + 4); h.ym('reader', 1);
+    h.pageViews('farm1', 'BY', GHOST_MIN_VIEWS + 4);
+    const res = await flagGhostVisits(h.env);
+    expect(res.flagged, 'помечен только тот, у кого прибора нет').toBe(1);
+    const vids = h.db.prepare('SELECT vid FROM stat_js_flags').all().map((r) => r.vid);
+    expect(vids).toEqual(['farm1']);
+    expect(vids, 'читателя с загрузившейся Метрикой не режем').not.toContain('reader');
+  });
+
+  it('блокировщик рекламы сам по себе не улика: нужны страницы без карточек', async () => {
+    const h = cutEnv();
+    h.pageViews('blocker', 'PL', 3); h.ym('blocker', 0);
+    h.pageViews('deep', 'PL', GHOST_MIN_VIEWS); h.ym('deep', 0);
+    const res = await flagGhostVisits(h.env);
+    expect(res.flagged, 'помечен только тот, кто листал страницы и не открыл ни карточки').toBe(1);
+    const vids = h.db.prepare('SELECT vid FROM stat_js_flags').all().map((r) => r.vid);
+    expect(vids).toEqual(['deep']);
+  });
+
+  it('повторный прогон не дублирует и не снижает оценку', async () => {
+    const h = cutEnv();
+    h.pageViews('farm1', 'CN', GHOST_MIN_VIEWS + 2);
+    await flagGhostVisits(h.env);
+    const again = await flagGhostVisits(h.env);
+    expect(again.flagged, 'уже помеченных второй раз не берём').toBe(0);
+    const rows = h.db.prepare('SELECT score, flags FROM stat_js_flags WHERE vid = ?').all('farm1');
+    expect(rows).toHaveLength(1);
+    expect((rows[0] as { flags: string }).flags.split(GHOST_FLAG)).toHaveLength(2);
+  });
+
+  it('помеченный визит уходит из живых цифр и попадает в строку про автоматы', async () => {
+    const h = cutEnv();
+    h.pageViews('farm1', 'BY', GHOST_MIN_VIEWS);
+    h.pageViews('human', 'BY', 2); h.itemView('human');
+    await flagGhostVisits(h.env);
+    const stats = await gatherVisitStats(h.env, 7);
+    expect(stats.views, 'живые — только человек').toBe(2);
+    expect(stats.uniquesSum).toBe(1);
+    expect(stats.autoViews, 'срез раскрыт числом').toBe(GHOST_MIN_VIEWS);
+    expect(stats.ghostViews).toBe(GHOST_MIN_VIEWS);
+    expect(stats.ghostVisitors).toBe(1);
+    const html = renderAudiencePage({ audience: { ...stats }, board: null });
+    expect(html).toContain('ночная перепроверка отсекла');
+    expect(html).toContain('ни одного просмотра карточки');
+  });
+});
+
+describe.skipIf(!Sqlite)('диагностика когорт по странам', () => {
+  it('ферма видна по признакам, целевая аудитория — нет', async () => {
+    const h = cutEnv();
+    // CN: 4 посетителя × 6 страниц, ни карточки, ни Метрики
+    for (const v of ['cn1', 'cn2', 'cn3', 'cn4']) h.pageViews(v, 'CN', 6);
+    // BY: живые люди — карточки, Метрика загрузилась
+    for (const v of ['by1', 'by2', 'by3']) { h.pageViews(v, 'BY', 2); h.itemView(v); h.ym(v, 1); }
+    const rows = await diagnoseCountryCohorts(h.env, 7);
+    const cn = rows.find((r) => r.country === 'CN') as CountryCohort;
+    const by = rows.find((r) => r.country === 'BY') as CountryCohort;
+    expect(cn.views).toBe(24);
+    expect(cn.visitors).toBe(4);
+    expect(cn.ymOk).toBe(0);
+    expect(cn.itemViews, 'джойн страны не размножает строки').toBe(0);
+    expect(cn.suspect, 'похоже на ферму').toBe(true);
+    expect(cn.excluded, 'CN уже срезана решением владельца').toBe(true);
+    expect(cn.verdict).toContain('решением владельца');
+    expect(by.suspect).toBe(false);
+    expect(by.itemViews).toBe(3);
+    expect(by.ymOk).toBe(3);
+    expect(by.viewsPerVisitor).toBe('2,0');
+    expect(by.verdict).toBe('целевая аудитория');
+  });
+
+  it('концентрация на одной заявке и кандидаты на срез', async () => {
+    const h = cutEnv();
+    // PL: 3 посетителя долбятся в одну карточку, Метрика не загрузилась
+    for (const v of ['pl1', 'pl2', 'pl3']) { h.pageViews(v, 'PL', 4); h.itemView(v, 'l1'); h.ym(v, 0); }
+    const rows = await diagnoseCountryCohorts(h.env, 7);
+    const pl = rows.find((r) => r.country === 'PL') as CountryCohort;
+    expect(pl.itemViews).toBe(3);
+    expect(pl.topListingShare, 'все просмотры одной заявки').toBe(1);
+    expect(pl.suspect, 'карточки есть — признак фермы не срабатывает').toBe(false);
+    expect(pl.verdict).toBe('целевая аудитория');
+  });
+
+  it('когорту из двух посетителей не диагностируем: шума больше, чем сигнала', async () => {
+    const h = cutEnv();
+    h.pageViews('lt1', 'LT', 10);
+    h.pageViews('lt2', 'LT', 10);
+    const rows = await diagnoseCountryCohorts(h.env, 7);
+    const lt = rows.find((r) => r.country === 'LT') as CountryCohort;
+    expect(lt.visitors).toBeLessThan(COHORT_MIN_VISITORS);
+    expect(lt.suspect).toBe(false);
+    expect(lt.verdict).toBe('мало посетителей для вывода');
+  });
+
+  it('секция диагностики печатается на странице и объясняет пороги', async () => {
+    const h = cutEnv();
+    for (const v of ['cn1', 'cn2', 'cn3']) h.pageViews(v, 'CN', 6);
+    for (const v of ['by1', 'by2', 'by3']) { h.pageViews(v, 'BY', 2); h.itemView(v); h.ym(v, 1); }
+    const cohorts = await diagnoseCountryCohorts(h.env, 7);
+    const html = renderAudiencePage({ audience: await gatherVisitStats(h.env, 7), board: null, cohorts });
+    expect(html).toContain('Диагностика когорт по странам');
+    expect(html).toContain('Метрика загрузилась');
+    expect(html).toContain('Кандидатов на срез нет');
+    expect(html, 'методика описывает перепроверку').toContain('Ночная перепроверка');
+    expect(html).toContain(GHOST_FLAG);
+  });
+
+  it('без когорт секции нет, а кандидат на срез назван по имени', () => {
+    const plain = renderAudiencePage({ audience, board: null });
+    expect(plain).not.toContain('Диагностика когорт по странам');
+    const cohorts: CountryCohort[] = [{
+      country: 'VN', views: 40, visitors: 5, viewsPerVisitor: '8,0', dcViews: 0,
+      ymOk: 0, ymBlocked: 0, autoVisitors: 0, ghostVisitors: 0, itemViews: 0,
+      topListingShare: 0, excluded: false, suspect: true, verdict: 'похоже на ферму — кандидат на срез',
+    }];
+    const html = renderAudiencePage({ audience, board: null, cohorts });
+    expect(html).toContain('Кандидаты на срез');
+    expect(html).toContain('VN');
+    expect(html).toContain('EXCLUDED_COUNTRIES');
+  });
+});
+
 /* ---------------- страница и CSV ---------------- */
 
 const audience: AudienceStats = {
   days: 7, generatedAt: '2026-11-16T06:08:00Z', coveredDays: 7, avgUniques: 65, views: 982,
   rawViews: 24334, uniquesSum: 456, pagesPerVisitor: '2,2', botsFiltered: 19913,
-  autoViews: 681, autoVisitors: 41,
+  autoViews: 681, autoVisitors: 41, countryCutViews: 0, countryCutVisitors: 0,
+  ghostViews: 0, ghostVisitors: 0,
   daily: [
     { day: '2026-11-13', uniques: 77, views: 404, bots: 2575, auto: 260 },
     { day: '2026-11-14', uniques: 59, views: 147, bots: 2874, auto: 421 },

@@ -201,7 +201,9 @@ describe('страница и CSV', () => {
     pagesPerVisitor: '1,7',
     botsFiltered: 30,
     autoViews: 0,
-    autoVisitors: 0,
+    autoVisitors: 0, countryCutViews: 0, countryCutVisitors: 0,
+    ghostViews: 0,
+    ghostVisitors: 0,
     daily: [
       { day: '2026-09-30', uniques: 20, views: 33, bots: 3, auto: 0 },
       { day: '2026-10-01', uniques: 28, views: 48, bots: 10, auto: 0 },
