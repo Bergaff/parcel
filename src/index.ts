@@ -10,8 +10,9 @@ import { buildCarryHubPage, buildCarryPage, buildLlmsTxt, carryOgSpec, carryWord
 import { carryPaths, resolveCarryPage } from './carry-pages';
 import { checkMediaCredentials, gatherMediaStats, getCookie, isMediaAuthed, mediaCookieValue, renderLoginPage } from './mediakit';
 import {
-  confirmJsVisit, decodeExternalCounts, diagnoseCountryCohorts, encodeExternalCounts, externalFor,
-  flagGhostVisits, gatherVisitStats, isTrackablePage,
+  clearExcludedCountriesCache, confirmJsVisit, decodeExternalCounts, diagnoseCountryCohorts,
+  encodeExternalCounts, EXCLUDED_COUNTRIES_KEY, externalFor, flagGhostVisits, gatherVisitStats,
+  isTrackablePage, parseExcludedCountries,
   METRIKA_CHECK_KEY, metrikaFlag, OWN_COOKIE, parseExternalCounts, pruneVisitStats, renderAudiencePage,
   setOwnVisitor, renderDailyCsv, trackPageView, trackItemView,
 } from './visit-stats';
@@ -938,6 +939,38 @@ app.post('/api/admin/metrika-check', async (c) => {
   const at = new Date().toISOString();
   await setSetting(c.env, METRIKA_CHECK_KEY, encodeExternalCounts(parsed.periods, at));
   return c.json({ ok: true, at, periods: parsed.periods });
+});
+
+/* ---------- Медиакит: исключение стран из живых цифр ---------- */
+/* Настройка владельца, а не хардкод: по умолчанию списка нет и по стране не
+   срезан никто (в 0.4.86 был зашит CN — вместе с живыми китайскими
+   посетителями, а заявки с китайскими городами на доске есть). Если когорта
+   доказанно не живая, владелец вписывает код страны здесь — срез действует
+   сразу, без деплоя, и раскрыт сноской в /mediakit. */
+
+app.get('/api/admin/excluded-countries', async (c) => {
+  const list = parseExcludedCountries(await getSetting(c.env, EXCLUDED_COUNTRIES_KEY).catch(() => null));
+  return c.json({ countries: list });
+});
+
+app.post('/api/admin/excluded-countries', async (c) => {
+  const body = await c.req.json().catch(() => ({})) as { countries?: unknown };
+  const raw = typeof body.countries === 'string'
+    ? body.countries
+    : Array.isArray(body.countries) ? body.countries.join(' ') : '';
+  const list = parseExcludedCountries(raw);
+  if (list.length > 10) {
+    return c.json({ error: 'Не больше 10 стран: список — исключение, а не вторая география.' }, 400);
+  }
+  if (list.length === 0) {
+    // пусто — «никто не срезан»: настройку удаляем, а не храним пустую строку
+    await deleteSetting(c.env, EXCLUDED_COUNTRIES_KEY);
+  } else {
+    await setSetting(c.env, EXCLUDED_COUNTRIES_KEY, list.join(','));
+  }
+  // кэш списка читается в воркере — сбрасываем, чтобы срез включился сразу
+  clearExcludedCountriesCache();
+  return c.json({ ok: true, countries: list });
 });
 
 /* ---------- SEO-видимость: корпуса ИИ + позиции ---------- */

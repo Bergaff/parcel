@@ -140,10 +140,13 @@ describe('серверная карточка (/item/:id открыт напря
     const html = renderDetailHtml(l, { origin: 'https://pop-utka.app' });
     expect(html).toContain('data-share="x1"');
     expect(html).toContain('поделиться');
+    // класс share-btn: на компьютере кнопку прячет styles.css, на телефоне она есть
+    expect(html).toContain('class="btn btn-line btn-lg share-btn" type="button" data-share="x1"');
     expect(html).toContain('Ищу передачу Минск → Варшава, выезд 20 мая 2030.');
     expect(html).toContain('https://pop-utka.app/item/x1');
     // «скопировать ссылку» остаётся — кто хочет только ссылку, тот её и берёт
     expect(html).toContain('data-copy="x1"');
+    expect(html).not.toContain('share-btn" type="button" data-copy');
   });
 
   it('подписка на направление печатается, только если бот настроен', () => {

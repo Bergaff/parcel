@@ -248,11 +248,14 @@ export async function flagGhostVisits(env: Env, days = 3): Promise<{ flagged: nu
 /* ------------------------------------------------------------------ */
 
 /** Меньше этого числа посетителей когорту не диагностируем: шума больше. */
-export const COHORT_MIN_VISITORS = 3;
-/** Доля посетителей с загрузившейся Метрикой ниже этой — признак фермы. */
-export const COHORT_FARM_YM = 0.02;
+export const COHORT_MIN_VISITORS = 5;
+/** Доля посетителей когорты, уже срезанных как автоматы/призраки: половина
+ *  и больше — когорта состоит из того же трафика. */
+export const COHORT_FARM_AUTO = 0.5;
+/** Страниц на посетителя не меньше этого при почти нулевых карточках. */
+export const COHORT_FARM_PAGES = 3;
 /** Доля просмотров карточек ниже этой — признак обходчика, а не человека. */
-export const COHORT_FARM_ITEMS = 0.1;
+export const COHORT_FARM_ITEMS = 0.05;
 
 export interface CountryCohort {
   country: string;
@@ -272,7 +275,7 @@ export interface CountryCohort {
   itemViews: number;
   /** какая доля просмотров карточек приходится на одну заявку (концентрация) */
   topListingShare: number;
-  /** когорта в списке EXCLUDED_COUNTRIES (уже срезана решением владельца) */
+  /** когорта в списке владельца (настройка EXCLUDED_COUNTRIES_KEY) — срезана */
   excluded: boolean;
   /** похожа на ферму по совокупности признаков */
   suspect: boolean;
@@ -292,6 +295,8 @@ export async function diagnoseCountryCohorts(env: Env, days = 7, limit = 20): Pr
   await ensureStatTables(env);
   const window = Math.max(1, Math.floor(days));
   const from = lastDays(window)[0]!;
+  // список владельца: помечаем, какие когорты уже срезаны (по умолчанию пуст)
+  const excludedList = await excludedCountries(env);
   const [mainRes, itemRes, topRes] = await Promise.all([
     env.DB.prepare(
       `SELECT COALESCE(v.country, '—') AS country, COUNT(*) AS views,
@@ -352,20 +357,22 @@ export async function diagnoseCountryCohorts(env: Env, days = 7, limit = 20): Pr
     const autoVisitors = Number(r.autoVisitors ?? 0);
     const ghostVisitors = Number(r.ghostVisitors ?? 0);
     const itemViews = items.get(country) ?? 0;
-    const excluded = country !== '—' && EXCLUDED_COUNTRIES.includes(country.toUpperCase());
-    const measured = ymOk + ymBlocked;
-    const ymShare = measured > 0 ? ymOk / measured : 0;
+    const excluded = country !== '—' && excludedList.includes(country.toUpperCase());
     const itemShare = views > 0 ? itemViews / views : 0;
-    const suspect = visitors >= COHORT_MIN_VISITORS
-      && views >= GHOST_MIN_VIEWS
-      && (measured === 0 || ymShare <= COHORT_FARM_YM)
-      && itemShare <= COHORT_FARM_ITEMS
-      && autoVisitors < visitors; // если всех уже срезали сигналами — это не новость
+    const autoShare = visitors > 0 ? autoVisitors / visitors : 0;
+    const pagesPerVisitor = visitors > 0 ? views / visitors : 0;
+    // Вердикт — по ПОВЕДЕНИЮ когорты, а не по стране и не по доступности
+    // Метрики: mc.yandex.ru режут блокировщики, а из части стран он недоступен,
+    // поэтому ноль загрузок доказательством не считается (в 0.4.86 на этом
+    // основании был срезан Китай — вместе с живыми людьми).
+    const suspect = visitors >= COHORT_MIN_VISITORS && !excluded
+      && (autoShare >= COHORT_FARM_AUTO
+        || (pagesPerVisitor >= COHORT_FARM_PAGES && itemShare <= COHORT_FARM_ITEMS));
     let verdict: string;
-    if (excluded) verdict = 'срезана решением владельца';
+    if (excluded) verdict = 'срезана вашим списком';
     else if (suspect) verdict = 'похоже на ферму — кандидат на срез';
     else if (visitors < COHORT_MIN_VISITORS) verdict = 'мало посетителей для вывода';
-    else verdict = 'целевая аудитория';
+    else verdict = 'признаков автоматов нет';
     out.push({
       country,
       views,
@@ -719,25 +726,78 @@ export interface AudienceDaily { day: string; uniques: number; views: number; bo
  *  же, что в медиаките, — браузер исполнил маячок. Без этого джойна отчёт
  *  считает ползунков с браузерными User-Agent, которые JavaScript не
  *  исполняли: владелец видел «12 просмотров» у заявки с одним настоящим. */
-/** Страны, исключённые из живых цифр решением владельца (14.12.2026).
- *  Когорта «Китай» в отчёте 09.12.2026: 238 просмотров за неделю (27 %,
- *  первое место в географии), Яндекс.Метрика не загрузилась ни у одного,
- *  большинство закрыло страницу до проверки («не измерено»), а целевая
- *  аудитория площадки (посылки BY↔PL/DE) из Китая не приезжает. Класс тот
- *  же, что браузерные автоматы (псевдоживые), но проверку сигналами когорта
- *  формально проходит — фермы на резидентных прокси эволюционировали после
- *  0.4.64. Исключение сделано по стране, открытым списком и с раскрытием:
- *  срез показан сноской, а не спрятан. */
-export const EXCLUDED_COUNTRIES: readonly string[] = ['CN'];
-const EXCLUDED_LIST = EXCLUDED_COUNTRIES.map((c) => `'${c}'`).join(', ');
-/** Визит-сутки не живые, если любой просмотр этих суток пришёл из исключённой
- *  страны. Джойн по stat_js (j) — алиас есть у каждого использования
- *  LIVE_JOIN, в том числе там, где v — stat_item_views без страны. */
-export const COUNTRY_CUT = `AND NOT EXISTS (SELECT 1 FROM stat_views s
-   WHERE s.day = j.day AND s.vid = j.vid AND s.country IN (${EXCLUDED_LIST}))`;
-const LIVE_JOIN_BASE = `JOIN stat_js j ON j.day = v.day AND j.vid = v.vid
+/**
+ * Исключение стран из живых цифр — настройка владельца, а не код.
+ *
+ * 14.12.2026 когорта «Китай» (238 просмотров за неделю, 27 %, первое место в
+ * географии, Яндекс.Метрика не загрузилась ни у одного) была срезана
+ * хардкодом `EXCLUDED_COUNTRIES = ['CN']`. Владелец решение отменил: на доске
+ * есть заявки с китайскими городами, люди оттуда заходят по-настоящему, и
+ * резать их по стране IP — значит врать в цифрах. К тому же «Метрика не
+ * загрузилась» само по себе не доказательство: mc.yandex.ru режут
+ * блокировщики, а из части стран он попросту недоступен.
+ *
+ * Поэтому теперь: (1) по умолчанию по стране не срезается НИКТО — настройки
+ * нет; (2) автоматы отсекаются по поведению, независимо от страны (проверка
+ * сигналами браузера + ночная перепроверка «призраков»); (3) подозрительные
+ * когорты видны в таблице диагностики; (4) если когорта всё же доказанно не
+ * живая, владелец исключает её страну в админке — сразу, без деплоя, и срез
+ * раскрыт сноской в медиаките.
+ */
+export const EXCLUDED_COUNTRIES_KEY = 'stats:excluded_countries';
+
+/** «cn, ru» / «CN RU» → ['CN', 'RU']: регистр не важен, мусор отбрасывается. */
+export function parseExcludedCountries(raw: string | null | undefined): string[] {
+  const out: string[] = [];
+  for (const part of String(raw ?? '').split(/[\s,;]+/)) {
+    const code = part.trim().toUpperCase();
+    if (/^[A-Z]{2}$/.test(code) && !out.includes(code)) out.push(code);
+  }
+  return out;
+}
+
+/** SQL-фрагмент среза по списку стран. Пустой список — пустая строка:
+ *  никто не срезан, и запрос остаётся ровно таким, как был до 0.4.86.
+ *  Джойн по stat_js (алиас j) есть у каждого использования LIVE_JOIN, в том
+ *  числе там, где v — stat_item_views без колонки страны. */
+export function excludedCountrySql(list: readonly string[]): string {
+  const codes = list.map((c) => c.trim().toUpperCase()).filter((c) => /^[A-Z]{2}$/.test(c));
+  if (codes.length === 0) return '';
+  return `AND NOT EXISTS (SELECT 1 FROM stat_views s
+   WHERE s.day = j.day AND s.vid = j.vid AND s.country IN (${codes.map((c) => `'${c}'`).join(', ')}))`;
+}
+
+const EXCLUDED_TTL = 60 * 1000;
+let excludedCache: { list: string[]; at: number } | null = null;
+
+/** Сбросить кэш списка стран (тесты и сохранение настройки в админке). */
+export function clearExcludedCountriesCache(): void {
+  excludedCache = null;
+}
+
+/** Список владельца из settings. Ошибки чтения — пустой список: лучше не
+ *  срезать никого, чем потерять живую аудиторию из-за сбоя базы. */
+export async function excludedCountries(env: Env): Promise<string[]> {
+  if (excludedCache && Date.now() - excludedCache.at < EXCLUDED_TTL) return excludedCache.list;
+  let list: string[] = [];
+  try {
+    const row = (await env.DB.prepare('SELECT value FROM settings WHERE key = ?')
+      .bind(EXCLUDED_COUNTRIES_KEY).first()) as { value?: unknown } | null;
+    list = parseExcludedCountries(row?.value == null ? null : String(row.value));
+  } catch (e) {
+    console.error('excluded countries read failed', e);
+    list = [];
+  }
+  excludedCache = { list, at: Date.now() };
+  return list;
+}
+
+/** Живая аудитория: визит-сутки подтверждены JS-маячком и прошли проверку
+ *  сигналами (в stat_js_flags пишет и проверка браузера, и ночная
+ *  перепроверка). Среза по стране здесь нет — он добавляется из настройки
+ *  владельца (excludedCountrySql) там, где её прочитали. */
+export const LIVE_JOIN = `JOIN stat_js j ON j.day = v.day AND j.vid = v.vid
    AND NOT EXISTS (SELECT 1 FROM stat_js_flags f WHERE f.day = v.day AND f.vid = v.vid AND f.score >= ${AUTO_SCORE})`;
-export const LIVE_JOIN = `${LIVE_JOIN_BASE} ${COUNTRY_CUT}`;
 
 /** Сверка с Метрикой: LEFT JOIN — посетитель без показания прибора остаётся
  *  в выборке как «не измерено» (COALESCE(y.ok, -1)), иначе доля загрузок
@@ -791,10 +851,13 @@ export interface AudienceStats {
   autoViews: number;
   /** Сколько таких «посетителей» (сумма суточных уникальных). */
   autoVisitors: number;
-  /** Срезано решением владельца по списку стран (EXCLUDED_COUNTRIES):
-   *  псевдоживая когорта, которую проверка сигналами не берёт. */
+  /** Срезано по списку стран владельца (настройка EXCLUDED_COUNTRIES_KEY).
+   *  По умолчанию список пуст и оба числа нулевые: по стране не срезан никто. */
   countryCutViews: number;
   countryCutVisitors: number;
+  /** Сам список — для сноски и методики. Поле появилось в 0.4.87, у старых
+   *  снимков его нет, поэтому необязательное. */
+  excludedCountries?: string[];
   /** Из строки «отсечено автоматами»: сколько срезано ночной перепроверкой
    *  (много страниц, ни одной карточки, Метрика не загрузилась). */
   ghostViews: number;
@@ -830,6 +893,15 @@ export async function gatherVisitStats(env: Env, days: number): Promise<Audience
   await ensureStatTables(env);
   const dayList = lastDays(days);
   const from = dayList[0]!;
+  // Исключение по странам — настройка владельца (по умолчанию списка нет и
+  // никто не срезан). Читаем до построения запросов: фрагмент входит в LIVE.
+  const excluded = await excludedCountries(env);
+  const cut = excludedCountrySql(excluded);
+  const LIVE = cut ? `${LIVE_JOIN} ${cut}` : LIVE_JOIN;
+  // для счётчика среза — джойн БЕЗ country-фрагмента, иначе был бы ноль
+  const countryWhere = excluded.length > 0
+    ? `AND v.country IN (${excluded.map((c) => `'${c}'`).join(', ')})`
+    : 'AND 0';
 
   // порядок важен: ownRes — счётчик «своих» просмотров, botRes — чат-боты,
   // autoRes — сколько срезано браузерных автоматов (по дням)
@@ -837,38 +909,38 @@ export async function gatherVisitStats(env: Env, days: number): Promise<Audience
     ymRes, ymGeoRes, ymDevRes, ymSrcRes, countryRes, ghostRes] = await Promise.all([
     env.DB.prepare(
       `SELECT v.day, COUNT(DISTINCT v.vid) AS uniques, COUNT(*) AS views
-       FROM stat_views v ${LIVE_JOIN} WHERE v.day >= ? AND v.bot = 0 ${NOT_OWN} GROUP BY v.day`
+       FROM stat_views v ${LIVE} WHERE v.day >= ? AND v.bot = 0 ${NOT_OWN} GROUP BY v.day`
     ).bind(from).all(),
     env.DB.prepare(
       `SELECT day, COUNT(*) AS total, SUM(bot) AS bots FROM stat_views WHERE day >= ? GROUP BY day`
     ).bind(from).all(),
     env.DB.prepare(
       `SELECT COALESCE(v.country, '—') AS country, COUNT(*) AS n FROM stat_views v
-       ${LIVE_JOIN} WHERE v.day >= ? AND v.bot = 0 ${NOT_OWN}
+       ${LIVE} WHERE v.day >= ? AND v.bot = 0 ${NOT_OWN}
        GROUP BY country ORDER BY n DESC LIMIT 15`
     ).bind(from).all(),
-    env.DB.prepare(`SELECT COUNT(*) AS n FROM stat_views v ${LIVE_JOIN} WHERE v.day >= ? AND v.bot = 0 ${NOT_OWN} AND v.dc = 1`).bind(from).first(),
+    env.DB.prepare(`SELECT COUNT(*) AS n FROM stat_views v ${LIVE} WHERE v.day >= ? AND v.bot = 0 ${NOT_OWN} AND v.dc = 1`).bind(from).first(),
     env.DB.prepare(
       `SELECT COALESCE(v.device, '—') AS name, COUNT(*) AS n FROM stat_views v
-       ${LIVE_JOIN} WHERE v.day >= ? AND v.bot = 0 ${NOT_OWN} GROUP BY device ORDER BY n DESC`
+       ${LIVE} WHERE v.day >= ? AND v.bot = 0 ${NOT_OWN} GROUP BY device ORDER BY n DESC`
     ).bind(from).all(),
     env.DB.prepare(
       `SELECT COALESCE(v.os, '—') AS name, COUNT(*) AS n FROM stat_views v
-       ${LIVE_JOIN} WHERE v.day >= ? AND v.bot = 0 ${NOT_OWN} GROUP BY os ORDER BY n DESC`
+       ${LIVE} WHERE v.day >= ? AND v.bot = 0 ${NOT_OWN} GROUP BY os ORDER BY n DESC`
     ).bind(from).all(),
     env.DB.prepare(
       `SELECT v.ref_group AS name, COUNT(*) AS n FROM stat_views v
-       ${LIVE_JOIN} WHERE v.day >= ? AND v.bot = 0 ${NOT_OWN} AND v.ref_group IS NOT NULL AND v.ref_group != 'Внутренние'
+       ${LIVE} WHERE v.day >= ? AND v.bot = 0 ${NOT_OWN} AND v.ref_group IS NOT NULL AND v.ref_group != 'Внутренние'
        GROUP BY v.ref_group ORDER BY n DESC`
     ).bind(from).all(),
     env.DB.prepare(
       `SELECT v.ref_host AS host, COUNT(*) AS n FROM stat_views v
-       ${LIVE_JOIN} WHERE v.day >= ? AND v.bot = 0 ${NOT_OWN} AND v.ref_host IS NOT NULL
+       ${LIVE} WHERE v.day >= ? AND v.bot = 0 ${NOT_OWN} AND v.ref_host IS NOT NULL
        GROUP BY v.ref_host ORDER BY n DESC LIMIT 10`
     ).bind(from).all(),
     env.DB.prepare(
       `SELECT v.kind AS name, COUNT(*) AS n FROM stat_views v
-       ${LIVE_JOIN} WHERE v.day >= ? AND v.bot = 0 ${NOT_OWN} GROUP BY v.kind ORDER BY n DESC`
+       ${LIVE} WHERE v.day >= ? AND v.bot = 0 ${NOT_OWN} GROUP BY v.kind ORDER BY n DESC`
     ).bind(from).all(),
     env.DB.prepare(
       `SELECT COUNT(*) AS n FROM stat_views v
@@ -897,27 +969,27 @@ export async function gatherVisitStats(env: Env, days: number): Promise<Audience
     env.DB.prepare(
       `SELECT COALESCE(y.ok, -1) AS ok, COUNT(DISTINCT v.vid) AS visitors,
               COUNT(*) AS views, SUM(CASE WHEN v.dc = 1 THEN 1 ELSE 0 END) AS dc
-       FROM stat_views v ${LIVE_JOIN} ${YM_JOIN}
+       FROM stat_views v ${LIVE} ${YM_JOIN}
        WHERE v.day >= ? AND v.bot = 0 ${NOT_OWN} GROUP BY ok`
     ).bind(from).all(),
     env.DB.prepare(
       `SELECT COALESCE(y.ok, -1) AS ok, COALESCE(v.country, '—') AS name,
               COUNT(DISTINCT v.vid) AS visitors
-       FROM stat_views v ${LIVE_JOIN} ${YM_JOIN}
+       FROM stat_views v ${LIVE} ${YM_JOIN}
        WHERE v.day >= ? AND v.bot = 0 ${NOT_OWN}
        GROUP BY ok, name ORDER BY ok DESC, visitors DESC`
     ).bind(from).all(),
     env.DB.prepare(
       `SELECT COALESCE(y.ok, -1) AS ok, COALESCE(v.device, '—') AS name,
               COUNT(DISTINCT v.vid) AS visitors
-       FROM stat_views v ${LIVE_JOIN} ${YM_JOIN}
+       FROM stat_views v ${LIVE} ${YM_JOIN}
        WHERE v.day >= ? AND v.bot = 0 ${NOT_OWN}
        GROUP BY ok, name ORDER BY ok DESC, visitors DESC`
     ).bind(from).all(),
     env.DB.prepare(
       `SELECT COALESCE(y.ok, -1) AS ok, v.ref_group AS name,
               COUNT(DISTINCT v.vid) AS visitors
-       FROM stat_views v ${LIVE_JOIN} ${YM_JOIN}
+       FROM stat_views v ${LIVE} ${YM_JOIN}
        WHERE v.day >= ? AND v.bot = 0 ${NOT_OWN}
          AND v.ref_group IS NOT NULL AND v.ref_group != 'Внутренние'
        GROUP BY ok, name ORDER BY ok DESC, visitors DESC`
@@ -927,8 +999,8 @@ export async function gatherVisitStats(env: Env, days: number): Promise<Audience
     // уже срезанные как автоматы, во второй сноске не дублируются
     env.DB.prepare(
       `SELECT COUNT(*) AS views, COUNT(DISTINCT v.day || '|' || v.vid) AS visitors
-       FROM stat_views v ${LIVE_JOIN_BASE}
-       WHERE v.day >= ? AND v.bot = 0 ${NOT_OWN} AND v.country IN (${EXCLUDED_LIST})`
+       FROM stat_views v ${LIVE_JOIN}
+       WHERE v.day >= ? AND v.bot = 0 ${NOT_OWN} ${countryWhere}`
     ).bind(from).first(),
     // сколько из срезанных автоматов приходится на ночную перепроверку
     // (признак «призрака»): раскрываем отдельно, чтобы сноска не врала
@@ -1032,6 +1104,7 @@ export async function gatherVisitStats(env: Env, days: number): Promise<Audience
     autoVisitors: dayList.reduce((a, day) => a + (autoMap.get(day)?.visitors ?? 0), 0),
     ghostViews: Number((ghostRes as { views: number } | null)?.views ?? 0),
     ghostVisitors: Number((ghostRes as { visitors: number } | null)?.visitors ?? 0),
+    excludedCountries: excluded,
     countryCutViews: Number((countryRes as { views: number } | null)?.views ?? 0),
     countryCutVisitors: Number((countryRes as { visitors: number } | null)?.visitors ?? 0),
     daily,
@@ -1292,7 +1365,7 @@ export function renderAudiencePage(opts: AudiencePageOpts): string {
   // целевая и Метрику не грузит вовсе — срез решением владельца, число не
   // прячем (сноска), в живые цифры не входит
   const countryNote = a.countryCutViews > 0
-    ? `<p class="plain">Отсечено решением владельца (14.12.2026) по списку стран (${EXCLUDED_COUNTRIES.join(', ')}): ${a.countryCutViews} ${plural(a.countryCutViews, 'просмотр', 'просмотра', 'просмотров')} у ${a.countryCutVisitors} ${plural(a.countryCutVisitors, 'посетителя', 'посетителей', 'посетителей')} за период. Эти браузеры исполняют маячок и формально проходят проверку сигналами, но Яндекс.Метрика не загружается ни у одного, а целевая аудитория площадки из этих стран не приезжает — когорта похожа на ферму на резидентных прокси. В живых цифрах их нет.</p>`
+    ? `<p class="plain">Отсечено по вашему списку стран (${esc((a.excludedCountries ?? []).join(', '))}): ${a.countryCutViews} ${plural(a.countryCutViews, 'просмотр', 'просмотра', 'просмотров')} у ${a.countryCutVisitors} ${plural(a.countryCutVisitors, 'посетителя', 'посетителей', 'посетителей')} за период — в живых цифрах выше их нет. Список задаётся в админке («настройки» → «Исключение стран из живых цифр») и по умолчанию пуст: по стране не срезается никто, автоматы отсекаются по поведению.</p>`
     : '';
   // «не считать меня»: владелец сайта заходит на доску сам, и без пометки его
   // просмотры выглядят как аудитория (повод — «РБ это я мог быть» в разборе
@@ -1325,10 +1398,10 @@ export function renderAudiencePage(opts: AudiencePageOpts): string {
     <thead><tr><th>Страна</th><th>Просмотры</th><th>Посетители</th><th>Стр/пос</th><th>Метрика загрузилась</th><th>Просмотры карточек</th><th>Отсечено автоматами</th><th>Вердикт</th></tr></thead>
     <tbody>${rows}</tbody>
   </table>
-  <p class="plain">Как читать: у целевой аудитории Метрика загружается почти у всех, просмотры карточек есть, а страницы на посетителя — одна-три. У фермы Метрика не загружается ни у кого, карточки не открывают вовсе (или долбятся в одну-две заявки), а страниц на посетителя много. Признаки порога: посетителей не меньше ${COHORT_MIN_VISITORS}, просмотров не меньше ${GHOST_MIN_VIEWS}, доля загрузок Метрики не выше ${pct(COHORT_FARM_YM)}, доля просмотров карточек не выше ${pct(COHORT_FARM_ITEMS)}.</p>
+  <p class="plain">Как читать: вердикт ставится по поведению когорты — доля уже отсечённых автоматов и призраков, страницы на посетителя и просмотры карточек (порог: посетителей не меньше ${COHORT_MIN_VISITORS}, подозрительно при доле автоматов от ${pct(COHORT_FARM_AUTO)} либо при ${COHORT_FARM_PAGES}+ страницах на посетителя и доле карточек не выше ${pct(COHORT_FARM_ITEMS)}). Колонка «Метрика загрузилась» — справка, а не приговор: счётчик режут блокировщики рекламы, а из части стран mc.yandex.ru недоступен и у живых людей, поэтому ноль загрузок сам по себе когорту не обвиняет. Концентрация показывает, сколько просмотров карточек когорты приходится на одну заявку: у людей заявки разные, обходчики долбятся в одну-две.</p>
   ${suspects.length > 0
-    ? `<p class="plain"><b>Кандидаты на срез</b> (решение за владельцем, список правится в EXCLUDED_COUNTRIES в src/visit-stats.ts): ${suspects.map((c) => `${countryFlag(c.country)} ${esc(countryName(c.country))} — ${c.views} ${plural(c.views, 'просмотр', 'просмотра', 'просмотров')} у ${c.visitors}`).join('; ')}.</p>`
-    : '<p class="plain">Кандидатов на срез нет: остальные когорты похожи на целевую аудиторию.</p>'}`;
+    ? `<p class="plain"><b>Кандидаты на срез</b> (решение за владельцем): ${suspects.map((c) => `${countryFlag(c.country)} ${esc(countryName(c.country))} — ${c.views} ${plural(c.views, 'просмотр', 'просмотра', 'просмотров')} у ${c.visitors}`).join('; ')}. Исключить страну из живых цифр можно в админке: «настройки» → «Исключение стран». Пока список пуст, по стране не срезан никто.</p>`
+    : '<p class="plain">Кандидатов на срез нет: остальные когорты похожи на целевую аудиторию. Список исключённых стран пуст — по стране не срезан никто.</p>'}`;
   })();
 
   const devices = sectionTable('Устройства', a.devices.map((d) => ({ a: esc(d.name), b: String(d.views), c: String(d.share).replace('.', ',') })));
@@ -1488,7 +1561,7 @@ export function renderAudiencePage(opts: AudiencePageOpts): string {
     <li>Просмотр страницы засчитывается при каждом открытии страниц доски (включая ответы из CDN-кэша), если браузер посетителя подтвердил себя JavaScript-маячком.</li>
     <li>«Просмотров карточек людьми · 30 дней» — сколько раз живые люди открывали карточки заявок за последние 30 суток: один человек на одну заявку в сутки, без роботов, визитов владельца и браузерных автоматов; считаются и прямые заходы (из поиска и мессенджеров), и клики по доске. Заход считается живым только после подтверждения маячком: превью ссылок в мессенджерах и иные загрузки карточки без JavaScript — не люди (до 0.4.85 они попадали в счётчик, и он к тому же не имел окна — «накапливался с момента включения», поэтому старые отчёты с этой цифрой несравнимы с новыми).</li>
     <li>Живой посетитель — чей браузер выполнил JavaScript страницы (маячок в app.js и на SEO-страницах) и прошёл проверку сигналами браузера. Все показатели страницы — плитки, график, таблицы и CSV — считаются по живой аудитории; сырые просмотры и отфильтрованные роботы — в примечании под плитками.</li>
-    <li>Исключение по списку стран (решение владельца от 14.12.2026, сейчас — CN): визит-сутки не считаются живыми, если любой просмотр этих суток пришёл из исключённой страны. Повод — когорта, которую проверка сигналами формально проходит, но которая не является целевой аудиторией и не грузит Яндекс.Метрику вовсе; число срезанных просмотров раскрыто сноской под плитками. Список меняется правкой EXCLUDED_COUNTRIES в src/visit-stats.ts.</li>
+    <li>По стране не срезается никто: список исключённых стран — настройка владельца в админке («настройки» → «Исключение стран из живых цифр»), по умолчанию он пуст. Хардкод страны (в 0.4.86 — CN) убран в 0.4.87: на доске есть заявки с китайскими городами, люди оттуда заходят по-настоящему, а «Яндекс.Метрика не загрузилась» доказательством не является — её режут блокировщики, а из части стран mc.yandex.ru недоступен. Если владелец задаёт список, визит-сутки из этих стран не считаются живыми, а число срезанного печатается сноской под плитками.</li>
     <li>Ночная перепроверка (с 0.4.86): визит-сутки, где маячок исполнен, открыто ${GHOST_MIN_VIEWS} и больше страниц, но нет ни одного просмотра карточки и ни одной загрузки Яндекс.Метрики, помечаются флагом «${GHOST_FLAG}» и прибавляются к числу отсечённых браузерных автоматов (в сноске под плитками раскрыто отдельной фразой) — так дожимаются обходчики, которые научились подделывать сигналы браузера. Живой человек так почти не ходит: он либо открывает карточку, либо смотрит одну-три страницы.</li>
     <li>Таблица признаков когорт печатается под географией: доля загрузок Метрики, просмотры карточек, концентрация на одной заявке, страницы на посетителя и число уже отсечённых автоматов. По этим же признакам принималось решение о срезе когорты CN; таблица показывает, есть ли кандидаты на срез сейчас.</li>
     <li>Проверка сигналами: маячок передаёт признак автоматизации (navigator.webdriver), размер экрана и плотность пикселей, языки браузера, число ядер процессора, поддержку касаний, платформу и часовой пояс. Скраперы и фермы на резидентных прокси JavaScript исполняют, но выдают себя этими сигналами — их просмотры исключаются из живых цифр и показываются отдельно («Отсечено автоматов»). Оценка мягкая: для исключения нужно несколько несовпадений сразу, настоящий посетитель с необычным браузером не отсекается.</li>

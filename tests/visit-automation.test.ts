@@ -9,16 +9,23 @@
  * (scoreClientSignals) и помеченные посетители дня выпадают из живых
  * агрегатов, оставаясь видимыми отдельной строкой «Отсечено автоматов».
  */
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 
 import type { Env } from '../src/types';
 import {
-  AUTO_SCORE, COHORT_MIN_VISITORS, confirmJsVisit, diagnoseCountryCohorts, flagGhostVisits,
-  GHOST_FLAG, GHOST_MIN_VIEWS, gatherVisitStats, renderAudiencePage, renderDailyCsv,
-  scoreClientSignals, type AudienceStats, type CountryCohort,
+  AUTO_SCORE, clearExcludedCountriesCache, COHORT_FARM_AUTO, COHORT_FARM_ITEMS,
+  COHORT_FARM_PAGES, COHORT_MIN_VISITORS, confirmJsVisit, diagnoseCountryCohorts,
+  excludedCountries, excludedCountrySql, EXCLUDED_COUNTRIES_KEY, flagGhostVisits,
+  GHOST_FLAG, GHOST_MIN_VIEWS, gatherVisitStats, parseExcludedCountries,
+  renderAudiencePage, renderDailyCsv, scoreClientSignals,
+  type AudienceStats, type CountryCohort,
 } from '../src/visit-stats';
 import { gatherMediaStats } from '../src/mediakit';
 import { countHumanItemViews, listMostViewed } from '../src/store';
+
+/* Список исключённых стран читается из базы и кэшируется на минуту: каждый
+   тест начинает с чистого кэша, иначе настройка одного харнесса уедет в другой. */
+beforeEach(() => { clearExcludedCountriesCache(); });
 
 const WIN_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 const IPHONE_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
@@ -248,6 +255,7 @@ CREATE TABLE stat_item_views (day TEXT NOT NULL, listing_id TEXT NOT NULL, vid T
   PRIMARY KEY (day, listing_id, vid));
 CREATE TABLE stat_bot_chats (chat_id TEXT PRIMARY KEY, last_seen TEXT NOT NULL);
 CREATE TABLE stat_own (vid TEXT PRIMARY KEY, added_at TEXT NOT NULL);
+CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE listings (id TEXT PRIMARY KEY, type TEXT, from_city TEXT, to_city TEXT, stops TEXT,
   status TEXT, departure_date TEXT, recurring TEXT, description TEXT, source TEXT,
   created_at TEXT, published_at TEXT, views INTEGER, by_admin INTEGER, hidden INTEGER)`;
@@ -298,59 +306,109 @@ function cutEnv() {
       .run(ts, day, vid, 'item', 0, country);
   const markOwn = (vid: string) =>
     db.prepare('INSERT INTO stat_own (vid, added_at) VALUES (?,?)').run(vid, ts);
+  /** Настройка владельца (settings) — там живёт список исключённых стран. */
+  const setSetting = (key: string, value: string) => {
+    db.prepare('INSERT INTO settings (key, value) VALUES (?,?)').run(key, value);
+    clearExcludedCountriesCache();
+  };
   const itemView = (vid: string, listing = 'l1') =>
     db.prepare('INSERT INTO stat_item_views (day, listing_id, vid, bot, own, ts) VALUES (?,?,?,?,?,?)')
       .run(day, listing, vid, 0, 0, ts);
   return {
     db, env: { DB: { prepare: make, batch } } as unknown as Env,
-    day, visit, pageViews, itemView, ym, rawView, markOwn,
+    day, visit, pageViews, itemView, ym, rawView, markOwn, setSetting,
   };
 }
 
-describe.skipIf(!Sqlite)('срез по списку стран (EXCLUDED_COUNTRIES) — на настоящем SQLite', () => {
-  it('китайская когорта не живая: uniques, география, просмотры карточек — без неё', async () => {
-    const { env, visit, itemView } = cutEnv();
-    visit('by1', 'BY');
-    visit('cn1', 'CN');
-    visit('cn2', 'CN');
-    itemView('by1'); itemView('cn1'); itemView('cn2');
-    const stats = await gatherVisitStats(env, 7);
-    expect(stats.uniquesSum, 'живой — только BY').toBe(1);
-    expect(stats.views).toBe(1);
-    expect(stats.countryCutViews, 'срез раскрыт числом').toBe(2);
-    expect(stats.countryCutVisitors).toBe(2);
-    expect(stats.countries.map((c) => c.country), 'Китая в географии нет').toEqual(['BY']);
-    expect(await countHumanItemViews(env, 30), 'просмотры карточек людьми — без когорты').toBe(1);
-    const top = await listMostViewed(env, 10);
-    expect(top[0]!.views).toBe(1);
+describe('список исключённых стран — данные, а не код', () => {
+  it('парсер: регистр не важен, разделители любые, мусор отбрасывается', () => {
+    expect(parseExcludedCountries('cn, ru')).toEqual(['CN', 'RU']);
+    expect(parseExcludedCountries(' CN  PL;LV ')).toEqual(['CN', 'PL', 'LV']);
+    expect(parseExcludedCountries('CN CN')).toEqual(['CN']);
+    expect(parseExcludedCountries('RUS, 12, C, , Китай')).toEqual([]);
+    expect(parseExcludedCountries(null)).toEqual([]);
+    expect(parseExcludedCountries(undefined)).toEqual([]);
   });
 
-  it('автомат, срезанный сигналами, не дублируется во второй сноске', async () => {
-    const { env, db, day, visit } = cutEnv();
-    visit('cn-farm', 'CN');
-    db.prepare('INSERT INTO stat_js_flags (day, vid, score, flags, updated_at) VALUES (?,?,?,?,?)')
-      .run(day, 'cn-farm', 4, 'webdriver', new Date().toISOString());
-    const stats = await gatherVisitStats(env, 7);
+  it('SQL-фрагмент: пустой список — пустая строка (никто не срезан)', () => {
+    expect(excludedCountrySql([])).toBe('');
+    expect(excludedCountrySql(['CN'])).toContain("s.country IN ('CN')");
+    expect(excludedCountrySql(['CN', 'RU'])).toContain("s.country IN ('CN', 'RU')");
+    // мусор не доезжает до SQL даже в обход парсера
+    expect(excludedCountrySql(["CN' OR 1=1 --"])).toBe('');
+  });
+});
+
+describe.skipIf(!Sqlite)('исключение стран из живых цифр — на настоящем SQLite', () => {
+  it('по умолчанию срезан никто: китайские посетители считаются живыми', async () => {
+    const h = cutEnv();
+    h.visit('by1', 'BY'); h.visit('cn1', 'CN'); h.visit('cn2', 'CN');
+    h.itemView('by1'); h.itemView('cn1'); h.itemView('cn2');
+    expect(await excludedCountries(h.env), 'настройки нет — список пуст').toEqual([]);
+    const stats = await gatherVisitStats(h.env, 7);
+    expect(stats.uniquesSum).toBe(3);
+    expect(stats.views).toBe(3);
+    expect(stats.countryCutViews).toBe(0);
+    expect(stats.excludedCountries).toEqual([]);
+    expect(stats.countries.map((c) => c.country).sort(), 'Китай в географии есть').toEqual(['BY', 'CN']);
+    expect(await countHumanItemViews(h.env, 30)).toBe(3);
+    expect((await listMostViewed(h.env, 10))[0]!.views).toBe(3);
+  });
+
+  it('список владельца включает срез: те же визиты уходят из живых цифр', async () => {
+    const h = cutEnv();
+    h.setSetting(EXCLUDED_COUNTRIES_KEY, 'cn');
+    h.visit('by1', 'BY'); h.visit('cn1', 'CN'); h.visit('cn2', 'CN');
+    h.itemView('by1'); h.itemView('cn1'); h.itemView('cn2');
+    expect(await excludedCountries(h.env)).toEqual(['CN']);
+    const stats = await gatherVisitStats(h.env, 7);
+    expect(stats.uniquesSum, 'живой — только BY').toBe(1);
+    expect(stats.countryCutViews, 'срез раскрыт числом').toBe(2);
+    expect(stats.countryCutVisitors).toBe(2);
+    expect(stats.excludedCountries).toEqual(['CN']);
+    expect(stats.countries.map((c) => c.country)).toEqual(['BY']);
+    expect(await countHumanItemViews(h.env, 30), 'отчёт и медиакит режут одинаково').toBe(1);
+    expect((await listMostViewed(h.env, 10))[0]!.views).toBe(1);
+  });
+
+  it('мусор в настройке не режет никого', async () => {
+    const h = cutEnv();
+    h.setSetting(EXCLUDED_COUNTRIES_KEY, 'RUS, 12, Китай');
+    h.visit('cn1', 'CN'); h.itemView('cn1');
+    const stats = await gatherVisitStats(h.env, 7);
+    expect(stats.uniquesSum).toBe(1);
+    expect(stats.countryCutViews).toBe(0);
+  });
+
+  it('автомат, срезанный сигналами, не дублируется в сноске про страны', async () => {
+    const h = cutEnv();
+    h.setSetting(EXCLUDED_COUNTRIES_KEY, 'CN');
+    h.visit('cn-farm', 'CN');
+    h.db.prepare('INSERT INTO stat_js_flags (day, vid, score, flags, updated_at) VALUES (?,?,?,?,?)')
+      .run(h.day, 'cn-farm', 4, 'webdriver', new Date().toISOString());
+    const stats = await gatherVisitStats(h.env, 7);
     expect(stats.autoViews, 'считается как автомат').toBe(1);
     expect(stats.countryCutViews, 'дважды не срезано').toBe(0);
     expect(stats.uniquesSum).toBe(0);
   });
 
-  it('сноска на странице говорит, кто и почему срезан', async () => {
+  it('сноска говорит, что список задаётся в админке, а методика — что по умолчанию никто не срезан', () => {
     const html = renderAudiencePage({
-      audience: { ...audience, countryCutViews: 238, countryCutVisitors: 141 },
+      audience: { ...audience, countryCutViews: 238, countryCutVisitors: 141, excludedCountries: ['CN'] },
       board: null,
     });
-    expect(html).toContain('Отсечено решением владельца (14.12.2026)');
-    expect(html).toContain('CN');
+    expect(html).toContain('Отсечено по вашему списку стран (CN)');
     expect(html).toContain('238');
-    expect(html, 'методика объясняет правило').toContain('EXCLUDED_COUNTRIES');
+    expect(html).toContain('Исключение стран из живых цифр');
+    expect(html, 'методика объясняет, что хардкода больше нет').toContain('По стране не срезается никто');
+    expect(html).not.toContain('решением владельца (14.12.2026)');
   });
 
   it('страны вне списка не страдают', async () => {
-    const { env, visit } = cutEnv();
-    for (const c of ['BY', 'PL', 'DE', 'US', 'CN']) visit(`v-${c}`, c);
-    const stats = await gatherVisitStats(env, 7);
+    const h = cutEnv();
+    h.setSetting(EXCLUDED_COUNTRIES_KEY, 'CN');
+    for (const c of ['BY', 'PL', 'DE', 'US', 'CN']) h.visit(`v-${c}`, c);
+    const stats = await gatherVisitStats(h.env, 7);
     expect(stats.uniquesSum).toBe(4);
     expect(stats.countryCutViews).toBe(1);
   });
@@ -474,43 +532,86 @@ describe.skipIf(!Sqlite)('ночная перепроверка «призрач
 describe.skipIf(!Sqlite)('диагностика когорт по странам', () => {
   it('ферма видна по признакам, целевая аудитория — нет', async () => {
     const h = cutEnv();
-    // CN: 4 посетителя × 6 страниц, ни карточки, ни Метрики
-    for (const v of ['cn1', 'cn2', 'cn3', 'cn4']) h.pageViews(v, 'CN', 6);
+    // CN: 6 посетителей × 6 страниц, ни одной карточки (Метрика тоже не
+    // загрузилась — но в вердикте это справка, а не доказательство)
+    for (const v of ['cn1', 'cn2', 'cn3', 'cn4', 'cn5', 'cn6']) h.pageViews(v, 'CN', 6);
     // BY: живые люди — карточки, Метрика загрузилась
-    for (const v of ['by1', 'by2', 'by3']) { h.pageViews(v, 'BY', 2); h.itemView(v); h.ym(v, 1); }
+    for (const v of ['by1', 'by2', 'by3', 'by4', 'by5']) { h.pageViews(v, 'BY', 2); h.itemView(v); h.ym(v, 1); }
     const rows = await diagnoseCountryCohorts(h.env, 7);
     const cn = rows.find((r) => r.country === 'CN') as CountryCohort;
     const by = rows.find((r) => r.country === 'BY') as CountryCohort;
-    expect(cn.views).toBe(24);
-    expect(cn.visitors).toBe(4);
+    expect(cn.views).toBe(36);
+    expect(cn.visitors).toBe(6);
     expect(cn.ymOk).toBe(0);
     expect(cn.itemViews, 'джойн страны не размножает строки').toBe(0);
-    expect(cn.suspect, 'похоже на ферму').toBe(true);
-    expect(cn.excluded, 'CN уже срезана решением владельца').toBe(true);
-    expect(cn.verdict).toContain('решением владельца');
+    expect(cn.suspect, '6 страниц на посетителя и ноль карточек — обходчик').toBe(true);
+    expect(cn.excluded, 'по умолчанию по стране никто не срезан').toBe(false);
+    expect(cn.verdict).toBe('похоже на ферму — кандидат на срез');
     expect(by.suspect).toBe(false);
-    expect(by.itemViews).toBe(3);
-    expect(by.ymOk).toBe(3);
+    expect(by.itemViews).toBe(5);
+    expect(by.ymOk).toBe(5);
     expect(by.viewsPerVisitor).toBe('2,0');
-    expect(by.verdict).toBe('целевая аудитория');
+    expect(by.verdict, 'пара страниц и открытая карточка — человек').toBe('признаков автоматов нет');
   });
 
-  it('концентрация на одной заявке и кандидаты на срез', async () => {
+  it('концентрация на одной заявке видна, но карточки — признак человека', async () => {
     const h = cutEnv();
-    // PL: 3 посетителя долбятся в одну карточку, Метрика не загрузилась
-    for (const v of ['pl1', 'pl2', 'pl3']) { h.pageViews(v, 'PL', 4); h.itemView(v, 'l1'); h.ym(v, 0); }
+    // PL: 5 посетителей долбятся в одну карточку, Метрика не загрузилась вовсе
+    for (const v of ['pl1', 'pl2', 'pl3', 'pl4', 'pl5']) { h.pageViews(v, 'PL', 4); h.itemView(v, 'l1'); h.ym(v, 0); }
     const rows = await diagnoseCountryCohorts(h.env, 7);
     const pl = rows.find((r) => r.country === 'PL') as CountryCohort;
-    expect(pl.itemViews).toBe(3);
+    expect(pl.itemViews).toBe(5);
     expect(pl.topListingShare, 'все просмотры одной заявки').toBe(1);
-    expect(pl.suspect, 'карточки есть — признак фермы не срабатывает').toBe(false);
-    expect(pl.verdict).toBe('целевая аудитория');
+    expect(pl.ymOk, 'Метрика не загрузилась ни у кого…').toBe(0);
+    expect(pl.suspect, '…но карточки открыты: блокировщик, а не ферма').toBe(false);
+    expect(pl.verdict).toBe('признаков автоматов нет');
   });
 
-  it('когорту из двух посетителей не диагностируем: шума больше, чем сигнала', async () => {
+  it('когорта из уже отсечённых автоматов подозрительна по доле, а не по Метрике', async () => {
+    const h = cutEnv();
+    for (const v of ['v1', 'v2', 'v3', 'v4', 'v5', 'v6']) {
+      h.pageViews(v, 'VN', 2); h.itemView(v); h.ym(v, 1);
+    }
+    // троих из шести проверка сигналами уже срезала
+    for (const v of ['v1', 'v2', 'v3']) {
+      h.db.prepare('INSERT INTO stat_js_flags (day, vid, score, flags, updated_at) VALUES (?,?,?,?,?)')
+        .run(h.day, v, 4, 'webdriver', new Date().toISOString());
+    }
+    const vn = (await diagnoseCountryCohorts(h.env, 7)).find((r) => r.country === 'VN') as CountryCohort;
+    expect(vn.autoVisitors).toBe(3);
+    expect(vn.suspect, `доля автоматов ${COHORT_FARM_AUTO} и выше`).toBe(true);
+    expect(vn.ymOk, 'Метрика загрузилась у всех — и всё равно подозрительны').toBeGreaterThan(0);
+  });
+
+  it('срезанная вашим списком когорта помечена как срезанная', async () => {
+    const h = cutEnv();
+    h.setSetting(EXCLUDED_COUNTRIES_KEY, 'cn');
+    for (const v of ['cn1', 'cn2', 'cn3', 'cn4', 'cn5', 'cn6']) h.pageViews(v, 'CN', 6);
+    const cn = (await diagnoseCountryCohorts(h.env, 7)).find((r) => r.country === 'CN') as CountryCohort;
+    expect(cn.excluded).toBe(true);
+    expect(cn.verdict).toBe('срезана вашим списком');
+  });
+
+  it('отскок на одну страницу без карточки — не ферма: люди так тоже ходят', async () => {
+    const h = cutEnv();
+    // 5 посетителей × 1 страница, карточку не открыли, Метрика не загрузилась:
+    // типичный заход из поиска — одна страница и закрыли. Резать нельзя.
+    for (const v of ['lv1', 'lv2', 'lv3', 'lv4', 'lv5']) { h.pageViews(v, 'LV', 1); h.ym(v, 0); }
+    const lv = (await diagnoseCountryCohorts(h.env, 7)).find((r) => r.country === 'LV') as CountryCohort;
+    expect(lv.visitors).toBe(5);
+    expect(lv.itemViews).toBe(0);
+    expect(lv.ymOk).toBe(0);
+    expect(lv.viewsPerVisitor).toBe('1,0');
+    expect(lv.suspect, 'страниц на посетителя меньше порога').toBe(false);
+    expect(lv.verdict).toBe('признаков автоматов нет');
+  });
+
+  it('малую когорту не диагностируем: шума больше, чем сигнала', async () => {
     const h = cutEnv();
     h.pageViews('lt1', 'LT', 10);
     h.pageViews('lt2', 'LT', 10);
+    h.pageViews('lt3', 'LT', 10);
+    h.pageViews('lt4', 'LT', 10);
     const rows = await diagnoseCountryCohorts(h.env, 7);
     const lt = rows.find((r) => r.country === 'LT') as CountryCohort;
     expect(lt.visitors).toBeLessThan(COHORT_MIN_VISITORS);
@@ -520,13 +621,14 @@ describe.skipIf(!Sqlite)('диагностика когорт по страна�
 
   it('секция диагностики печатается на странице и объясняет пороги', async () => {
     const h = cutEnv();
-    for (const v of ['cn1', 'cn2', 'cn3']) h.pageViews(v, 'CN', 6);
-    for (const v of ['by1', 'by2', 'by3']) { h.pageViews(v, 'BY', 2); h.itemView(v); h.ym(v, 1); }
+    for (const v of ['cn1', 'cn2', 'cn3', 'cn4', 'cn5']) h.pageViews(v, 'CN', 6);
+    for (const v of ['by1', 'by2', 'by3', 'by4', 'by5']) { h.pageViews(v, 'BY', 2); h.itemView(v); h.ym(v, 1); }
     const cohorts = await diagnoseCountryCohorts(h.env, 7);
     const html = renderAudiencePage({ audience: await gatherVisitStats(h.env, 7), board: null, cohorts });
     expect(html).toContain('Диагностика когорт по странам');
     expect(html).toContain('Метрика загрузилась');
-    expect(html).toContain('Кандидатов на срез нет');
+    expect(html, 'когорта-ферма названа кандидатом').toContain('Кандидаты на срез');
+    expect(html).toContain('справка, а не приговор');
     expect(html, 'методика описывает перепроверку').toContain('Ночная перепроверка');
     expect(html).toContain(GHOST_FLAG);
   });
@@ -542,7 +644,7 @@ describe.skipIf(!Sqlite)('диагностика когорт по страна�
     const html = renderAudiencePage({ audience, board: null, cohorts });
     expect(html).toContain('Кандидаты на срез');
     expect(html).toContain('VN');
-    expect(html).toContain('EXCLUDED_COUNTRIES');
+    expect(html).toContain('Исключение стран');
   });
 });
 

@@ -790,6 +790,13 @@ button { font-family: inherit; }
 }
 .stats-table tbody tr:last-child th,
 .stats-table tbody tr:last-child td { border-bottom: none; }
+/* «Поделиться» — только на телефоне: там есть системный лист шеринга
+   (navigator.share) и текст объявления уходит в чат одним касанием. На
+   компьютере кнопки нет — рядом остаётся «скопировать ссылку», а готовый
+   текст для пересылки автор получает в Telegram после публикации. */
+@media (min-width: 641px) {
+  .share-btn { display: none; }
+}
 .stats-table-wide { font-size: 14px; }
 @media (max-width: 640px) {
   .stats-table thead th:nth-child(3),

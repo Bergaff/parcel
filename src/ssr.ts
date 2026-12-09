@@ -218,7 +218,7 @@ export function renderDetailHtml(l: Listing, opts: DetailOptions): string {
     opts.botUsername
       ? `<a class="btn btn-line btn-lg subscribe-link" href="https://t.me/${escapeHtml(opts.botUsername)}?start=watch" target="_blank" rel="noopener">подписаться на направление</a>`
       : null,
-    `<button class="btn btn-line btn-lg" type="button" data-share="${escapeHtml(l.id)}" data-share-text="${escapeHtml(shareTextForListing(l, `${opts.origin}/item/${encodeURIComponent(l.id)}`))}">поделиться</button>`,
+    `<button class="btn btn-line btn-lg share-btn" type="button" data-share="${escapeHtml(l.id)}" data-share-text="${escapeHtml(shareTextForListing(l, `${opts.origin}/item/${encodeURIComponent(l.id)}`))}">поделиться</button>`,
     `<button class="btn btn-line btn-lg" type="button" data-copy="${escapeHtml(l.id)}">скопировать ссылку</button>`,
   ].filter(Boolean).join('\n      ');
 

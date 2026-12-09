@@ -713,7 +713,10 @@ function renderDetail(l, meta) {
   }
   actions.push(
     el('button', {
-      class: 'btn btn-line btn-lg',
+      // «поделиться» — только на телефоне (styles.css прячет .share-btn на
+      // экранах шире 640px): на компьютере системного шеринга нет, а текст
+      // объявления там заменяет «скопировать ссылку»
+      class: 'btn btn-line btn-lg share-btn',
       text: 'поделиться',
       title: 'Отправить объявление в свой чат: системный шеринг или текст со ссылкой в буфер',
       onclick: () => shareListing(l),
@@ -3469,6 +3472,12 @@ async function renderAdminSettings() {
     const mres = await adminApi('/api/admin/metrika-check');
     if (mres.ok) metrika = await mres.json();
   } catch { /* без сверки настройки работают */ }
+  // список стран, исключённых из живых цифр (по умолчанию пуст)
+  let excluded = null;
+  try {
+    const eres = await adminApi('/api/admin/excluded-countries');
+    if (eres.ok) excluded = await eres.json();
+  } catch { /* карточка останется с пустым полем */ }
 
   const status = data.source === 'db'
     ? `задан здесь · логин: ${data.login}`
@@ -3503,7 +3512,78 @@ async function renderAdminSettings() {
       }),
     ]),
   ]);
-  listEl.replaceChildren(card, metrikaCard(metrika));
+  listEl.replaceChildren(card, metrikaCard(metrika), excludedCountriesCard(excluded));
+}
+
+/* ---------- настройки: исключение стран из живых цифр ---------- */
+
+/* Список — исключение, а не правило: по умолчанию он пуст, и по стране не
+   срезан никто. В 0.4.86 Китай был зашит в код, но на доске есть заявки с
+   китайскими городами — живых людей резать нельзя. Поэтому решение принимается
+   здесь, по таблице «Диагностика когорт по странам» в /mediakit, и действует
+   сразу, без деплоя. */
+function excludedCountriesCard(data) {
+  const list = (data && data.countries) || [];
+  return el('section', { class: 'admin-card' }, [
+    el('h3', { text: 'Исключение стран из живых цифр' }),
+    el('p', { class: 'empty-note' }, [
+      el('b', { text: 'Сейчас: ' }),
+      list.length
+        ? `срезаны ${list.join(', ')} — медиакит печатает сноску с числом срезанных просмотров.`
+        : 'список пуст — по стране не срезан никто, в цифрах все живые посетители.',
+    ]),
+    el('label', {}, [
+      'коды стран (ISO, через запятую) ',
+      el('input', {
+        type: 'text', id: 'excluded-countries', autocomplete: 'off',
+        placeholder: 'пусто — никто не срезан', value: list.join(', '),
+        style: 'width:24ch',
+      }),
+    ]),
+    el('p', {
+      class: 'empty-note',
+      text: 'Автоматы отсекаются по поведению, независимо от страны: проверка сигналами браузера и ночная перепроверка (много страниц, ни одной карточки, ни одной загрузки Метрики). Сюда стоит вписывать страну только если когорта доказанно не живая — например, половина её посетителей уже отсечена как автоматы, а карточки она не открывает вовсе. «Яндекс.Метрика не загрузилась» доказательством не считается: счётчик режут блокировщики, а из части стран он недоступен.',
+    }),
+    el('p', {
+      class: 'empty-note',
+      text: 'Признаки смотрят в /mediakit → «Диагностика когорт по странам». Срез действует сразу после сохранения: цифры пересчитываются и в медиаките, и в отчёте «Самые просматриваемые».',
+    }),
+    el('div', { style: 'display:flex;gap:8px;margin-top:10px' }, [
+      el('button', { class: 'btn btn-ink btn-sm', type: 'button', text: 'сохранить список', onclick: () => adminSaveExcluded() }),
+      el('button', { class: 'btn btn-line btn-sm', type: 'button', text: 'очистить (никто не срезан)', onclick: () => adminSaveExcluded(true) }),
+      el('a', { class: 'btn btn-line btn-sm', href: '/mediakit', target: '_blank', rel: 'noopener', text: 'открыть медиакит' }),
+    ]),
+  ]);
+}
+
+async function adminSaveExcluded(clear) {
+  const node = document.querySelector('#excluded-countries');
+  const raw = clear ? '' : (node ? String(node.value || '') : '');
+  if (!clear) {
+    for (const part of raw.split(/[\s,;]+/).filter(Boolean)) {
+      if (!/^[A-Za-z]{2}$/.test(part.trim())) {
+        toast(`«${part}» не похоже на код страны: нужны две буквы, например CN или PL.`);
+        return;
+      }
+    }
+  }
+  try {
+    const res = await adminApi('/api/admin/excluded-countries', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ countries: raw }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      toast(data.error || 'Не получилось сохранить.');
+      return;
+    }
+    const saved = (data.countries || []).join(', ');
+    if (node) node.value = saved;
+    toast(saved ? `Срезаны страны: ${saved}.` : 'Список пуст — по стране никто не срезан.');
+  } catch {
+    toast('Не получилось сохранить: проверьте связь.');
+  }
 }
 
 /* ---------- настройки: сверка аудитории с Яндекс.Метрикой ---------- */

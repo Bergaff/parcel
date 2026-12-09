@@ -10,7 +10,7 @@ import { nextRecurringDate } from './parser';
 // прошёл проверку сигналами. Отчёт просмотров заявок и колонка «просмотров»
 // вкладки «на доске» считают только таких — иначе число накручивают ползунки
 // с браузерными User-Agent без JavaScript.
-import { LIVE_JOIN } from './visit-stats';
+import { excludedCountries, excludedCountrySql, LIVE_JOIN } from './visit-stats';
 // IndexNow: очередь адресов на переиндексацию (см. src/indexnow.ts)
 import { boardPaths, listingPaths, queueListingChange, queuePaths } from './indexnow';
 
@@ -683,6 +683,14 @@ export async function listNewListingsForRoute(
   return ((res.results ?? []) as unknown as Array<Record<string, unknown>>).map(mapRow);
 }
 
+/** Тот же джойн «живых», что в медиаките, плюс срез по списку стран
+ *  владельца (настройка stats:excluded_countries). По умолчанию списка нет —
+ *  возвращается чистый LIVE_JOIN: по стране не срезан никто. */
+async function liveJoin(env: Env): Promise<string> {
+  const cut = excludedCountrySql(await excludedCountries(env));
+  return cut ? `${LIVE_JOIN} ${cut}` : LIVE_JOIN;
+}
+
 /** «Просмотры карточек людьми» для медиакита — те же «люди», что в отчёте
  *  «Самые просматриваемые»: визит, подтверждённый JS-маячком (LIVE_JOIN),
  *  без роботов, без визитов владельца и без браузерных автоматов. Окно —
@@ -694,9 +702,10 @@ export async function listNewListingsForRoute(
  *  кратный рост аудитории (письмо владельца 09.12.2026). */
 export async function countHumanItemViews(env: Env, days = 30): Promise<number> {
   const window = Math.max(1, Math.floor(days));
+  const live = await liveJoin(env);
   const row = await env.DB.prepare(
     `SELECT COUNT(*) AS v FROM stat_item_views v
-       ${LIVE_JOIN}
+       ${live}
       WHERE v.bot = 0 AND v.own = 0
         AND datetime(v.ts) >= datetime('now', '-${window} days')`
   ).first<Record<string, unknown> | null>().catch(() => null);
@@ -716,10 +725,11 @@ async function withHumanViews(env: Env, rows: Listing[]): Promise<Listing[]> {
   try {
     const ids = rows.map((r) => r.id);
     const ph = ids.map(() => '?').join(', ');
+    const live = await liveJoin(env);
     const res = await env.DB.prepare(
       `SELECT v.listing_id, COUNT(*) AS n
          FROM stat_item_views v
-         ${LIVE_JOIN}
+         ${live}
         WHERE v.bot = 0 AND v.own = 0 AND v.listing_id IN (${ph})
         GROUP BY v.listing_id`
     ).bind(...ids).all();
@@ -2614,10 +2624,11 @@ export async function listDailyStats(env: Env, limit = 90): Promise<DailyCount[]
  *  Сырой счётчик listings.views для отчёта не используется. */
 export async function listMostViewed(env: Env, limit = 10): Promise<Listing[]> {
   const cap = Math.min(50, Math.max(1, limit));
+  const live = await liveJoin(env);
   const res = await env.DB.prepare(
     `SELECT l.*, COUNT(*) AS human_views
        FROM stat_item_views v
-       ${LIVE_JOIN}
+       ${live}
        JOIN listings l ON l.id = v.listing_id
       WHERE v.bot = 0 AND v.own = 0
         AND l.status IN ('published', 'expired') AND (l.hidden IS NULL OR l.hidden != 1)
@@ -2692,7 +2703,8 @@ export async function itemViewWindows(env: Env, limit = 12): Promise<ItemViewWin
   const yesterdayDay = mskDayIso(now - 86400000);
   const sinceDay = mskDayIso(now - 6 * 86400000);
   // тот же джойн «живых» для подзапроса «всего за время» — под другим алиасом
-  const liveAll = LIVE_JOIN.split('v.').join('v2.');
+  const live = await liveJoin(env);
+  const liveAll = live.split('v.').join('v2.');
   const [dayRes, weekRes, rowRes] = await Promise.all([
     env.DB.prepare(
       // псевдоним msk_day, а не day: в запросе два стола с колонкой day
@@ -2701,7 +2713,7 @@ export async function itemViewWindows(env: Env, limit = 12): Promise<ItemViewWin
       `SELECT date(v.ts, '+3 hours') AS msk_day, COUNT(*) AS views,
               COUNT(DISTINCT v.listing_id) AS listings
          FROM stat_item_views v
-         ${LIVE_JOIN}
+         ${live}
          JOIN listings l ON l.id = v.listing_id
         WHERE v.bot = 0 AND v.own = 0 AND date(v.ts, '+3 hours') >= ?
           AND l.status IN ('published', 'expired') AND (l.hidden IS NULL OR l.hidden != 1)
@@ -2710,7 +2722,7 @@ export async function itemViewWindows(env: Env, limit = 12): Promise<ItemViewWin
     env.DB.prepare(
       `SELECT COUNT(*) AS views, COUNT(DISTINCT v.listing_id) AS listings
          FROM stat_item_views v
-         ${LIVE_JOIN}
+         ${live}
          JOIN listings l ON l.id = v.listing_id
         WHERE v.bot = 0 AND v.own = 0 AND date(v.ts, '+3 hours') >= ?
           AND l.status IN ('published', 'expired') AND (l.hidden IS NULL OR l.hidden != 1)`
@@ -2723,7 +2735,7 @@ export async function itemViewWindows(env: Env, limit = 12): Promise<ItemViewWin
               (SELECT COUNT(*) FROM stat_item_views v2 ${liveAll}
                 WHERE v2.listing_id = l.id AND v2.bot = 0 AND v2.own = 0) AS total
          FROM stat_item_views v
-         ${LIVE_JOIN}
+         ${live}
          JOIN listings l ON l.id = v.listing_id
         WHERE v.bot = 0 AND v.own = 0 AND date(v.ts, '+3 hours') >= ?
           AND l.status IN ('published', 'expired') AND (l.hidden IS NULL OR l.hidden != 1)
