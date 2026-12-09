@@ -224,10 +224,22 @@ describe('страница и CSV', () => {
     bot: { total: 17, active: 7, groups: 2, privates: 15 },
   };
 
+  it('плитка просмотров карточек говорит про окно 30 дней, а не «за всё время»', () => {
+    // до 0.4.85 подпись не имела окна, а счётчик накапливался с момента
+    // включения: два отчёта за разные месяцы нельзя было сравнить
+    const html = renderAudiencePage({
+      audience,
+      board: { onBoard: 10, last30Arrived: 20, last30Cities: 3, views30: 1170 },
+    });
+    expect(html).toContain('<b>1170</b><span>просмотров карточек людьми · 30 дней</span>');
+    expect(html).not.toContain('Накапливаются с момента включения');
+    expect(html, 'методика объясняет маячок').toContain('превью ссылок в мессенджерах');
+  });
+
   it('карточки, график, таблицы, методика, действия', () => {
     const html = renderAudiencePage({
       audience,
-      board: { onBoard: 154, last30Arrived: 210, last30Cities: 17, viewsTotal: 5230 },
+      board: { onBoard: 154, last30Arrived: 210, last30Cities: 17, views30: 5230 },
     });
     for (const marker of [
       'посетителей в день (среднее)', '28', 'просмотров страниц', '48',
@@ -327,10 +339,12 @@ describe('агрегаты — только живая аудитория', () =
   });
 });
 
-describe('плитка «просмотров карточек людьми» — честный счётчик', () => {
-  /** Заглушка D1: stat_item_views отдаёт число (или «таблицы нет»). */
-  function statsEnv(opts: { views?: number; noTable?: boolean } = {}): Env {
+describe('плитка «просмотров карточек людьми» — честный счётчик с окном', () => {
+  /** Заглушка D1: stat_item_views отдаёт число (или «таблицы нет»), SQL пишем. */
+  function statsEnv(opts: { views?: number; noTable?: boolean } = {}) {
+    const calls: string[] = [];
     const make = (sql: string) => {
+      calls.push(sql);
       const stmt = {
         bind: () => stmt,
         async run() { return { meta: { changes: 0 } }; },
@@ -350,16 +364,32 @@ describe('плитка «просмотров карточек людьми» �
       };
       return stmt;
     };
-    return { DB: { prepare: make, batch: async (s: unknown[]) => s } } as unknown as Env;
+    return { env: { DB: { prepare: make, batch: async (s: unknown[]) => s } } as unknown as Env, calls };
   }
 
   it('берёт живые просмотры из stat_item_views, а не сырой listings.views', async () => {
-    const stats = await gatherMediaStats(statsEnv({ views: 42 }));
-    expect(stats.viewsTotal).toBe(42);
+    const { env } = statsEnv({ views: 42 });
+    const stats = await gatherMediaStats(env);
+    expect(stats.views30).toBe(42);
+  });
+
+  it('«люди» — те же, что в отчёте: маячок, и окно 30 суток, а не «за всё время»', async () => {
+    // причина письма владельца 09.12.2026: без джойна с маячком в «людей»
+    // попадали превью ссылок в мессенджерах (загрузка /item без JavaScript),
+    // а без окна счётчик накапливался с момента включения — отчёты за
+    // разные месяцы оказывались несравнимы
+    const { env, calls } = statsEnv({ views: 42 });
+    await gatherMediaStats(env);
+    const q = calls.find((c) => /FROM stat_item_views/.test(c))!;
+    expect(q, 'визит без маячка — не человек').toContain('JOIN stat_js j ON j.day = v.day AND j.vid = v.vid');
+    expect(q, 'браузерные автоматы не люди').toContain('stat_js_flags');
+    expect(q, 'роботы и владелец исключены на уровне SQL').toContain('v.bot = 0 AND v.own = 0');
+    expect(q, 'окно — последние 30 суток').toContain(`datetime('now', '-30 days')`);
   });
 
   it('таблицы ещё нет (счётчик не задеплоен) — 0 без падения страницы', async () => {
-    const stats = await gatherMediaStats(statsEnv({ noTable: true }));
-    expect(stats.viewsTotal).toBe(0);
+    const { env } = statsEnv({ noTable: true });
+    const stats = await gatherMediaStats(env);
+    expect(stats.views30).toBe(0);
   });
 });

@@ -11,7 +11,7 @@
  * приватной.
  */
 import type { Env } from './types';
-import { getCounts, getSetting, listDailyStats } from './store';
+import { countHumanItemViews, getCounts, getSetting, listDailyStats } from './store';
 
 /* ------------------------------------------------------------------ */
 /* Данные                                                              */
@@ -25,8 +25,9 @@ export interface MediaStats {
   onBoard: { offer: number; request: number };
   /** Последние 30 дней. */
   last30: { arrived: number; approved: number; cities: number; directions: number };
-  /** Суммарные просмотры карточек (за всё время). */
-  viewsTotal: number;
+  /** Просмотры карточек людьми за последние 30 дней (те же «люди», что в
+   *  отчёте «Самые просматриваемые»). */
+  views30: number;
   /** Динамика заявок по дням, старые → новые. */
   daily: MediaDaily[];
   topDirections: Array<{ from: string; to: string; n: number }>;
@@ -60,19 +61,9 @@ export async function gatherMediaStats(env: Env): Promise<MediaStats> {
          UNION SELECT to_city FROM listings WHERE ${window30}
        )`
     ).first()) as { n: number } | null,
-    // Честные просмотры карточек: живые люди из stat_item_views — один человек
-    // на заявку в сутки, без роботов и визитов владельца; считаются и прямые
-    // заходы (поиск, мессенджеры), и клики по доске. Раньше здесь был
-    // SUM(listings.views) — сырой счётчик: только клики внутри сайта, боты и
-    // обновления страницы его накручивали (повод — «цифры не должны врать»).
-    // Браузерные автоматы (stat_js_flags — headless-фермы, исполняющие
-    // JS-маячок; порог AUTO_SCORE в visit-stats.ts) тоже не люди.
-    // Таблица появляется вместе со счётчиком: пока её нет, показываем 0.
-    (await env.DB.prepare(
-      `SELECT COUNT(*) AS v FROM stat_item_views iv WHERE iv.bot = 0 AND iv.own = 0
-         AND NOT EXISTS (SELECT 1 FROM stat_js_flags f
-                          WHERE f.day = iv.day AND f.vid = iv.vid AND f.score >= 3)`
-    ).first().catch(() => ({ v: 0 }))) as { v: number } | null,
+    // Просмотры карточек людьми за 30 дней: определение «людей» и окно — в
+    // countHumanItemViews (src/store.ts), там же история прежних цифр.
+    countHumanItemViews(env, 30),
   ]);
 
   const srcRows = ((srcRes.results ?? []) as unknown as Array<{ source?: string; n?: number }>)
@@ -98,7 +89,7 @@ export async function gatherMediaStats(env: Env): Promise<MediaStats> {
       cities: Number(cityRes?.n ?? 0),
       directions: ((topRes.results ?? []) as unknown as Array<Record<string, unknown>>).length,
     },
-    viewsTotal: Number(viewRes?.v ?? 0),
+    views30: Number(viewRes ?? 0),
     daily: daily30.map((d) => ({ day: d.day, arrived: d.arrived })),
     topDirections: ((topRes.results ?? []) as unknown as Array<Record<string, unknown>>).map((r) => ({
       from: String(r.from_city ?? ''), to: String(r.to_city ?? ''), n: Number(r.n ?? 0),

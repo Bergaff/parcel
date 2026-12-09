@@ -23,7 +23,7 @@ vi.mock('../src/og', () => ({
 
 import type { Env } from '../src/types';
 import { pruneVisitStats, trackItemView } from '../src/visit-stats';
-import { itemViewWindows, listAdminBoard, listMostViewed } from '../src/store';
+import { countHumanItemViews, itemViewWindows, listAdminBoard, listMostViewed } from '../src/store';
 import { mskDayIso } from '../src/util';
 import worker, { mergeViewed } from '../src/index';
 
@@ -604,5 +604,75 @@ describe.skipIf(!Sqlite)('itemViewWindows на настоящем SQLite (SQL и
     expect(w.today).toBeNull();
     expect(w.week).toEqual({ views: 0, listings: 0 });
     expect(w.rows, 'в окне строк нет: объявление смотрели месяц назад').toEqual([]);
+  });
+});
+
+describe.skipIf(!Sqlite)('медиакит: просмотры карточек людьми — те же люди, что в отчёте, окно 30 дней', () => {
+  const iso = (daysAgo: number, hour = 12) => {
+    const d = new Date(Date.now() - daysAgo * 86400000);
+    return `${d.toISOString().slice(0, 11)}${String(hour).padStart(2, '0')}:00:00.000Z`;
+  };
+  const utcDay = (daysAgo: number, hour = 12) => iso(daysAgo, hour).slice(0, 10);
+
+  function fx() {
+    const { db, env } = sqliteEnv();
+    db.prepare(
+      `INSERT INTO listings (id, type, from_city, to_city, stops, status, departure_date, description,
+                              source, created_at, published_at, views, by_admin, hidden)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+    ).run('live', 'offer', 'Прага', 'Москва', '[]', 'published', null, 'еду', 'telegram', iso(40), iso(40), 0, 0, 0);
+    const view = db.prepare('INSERT INTO stat_item_views (day, listing_id, vid, bot, own, ts) VALUES (?,?,?,?,?,?)');
+    const js = db.prepare('INSERT INTO stat_js (day, vid) VALUES (?,?)');
+    const flags = db.prepare('INSERT INTO stat_js_flags (day, vid, score, flags, updated_at) VALUES (?,?,?,?,?)');
+    /** Человек: маячок исполнен (есть строка stat_js за те же сутки и vid). */
+    const human = (daysAgo: number, vid: string) => {
+      js.run(utcDay(daysAgo), vid);
+      view.run(utcDay(daysAgo), 'live', vid, 0, 0, iso(daysAgo));
+    };
+    /** Загрузка карточки без JavaScript: превью ссылки в мессенджере, краулер
+     *  с браузерным User-Agent — строка просмотра есть, маячка нет. */
+    const noJs = (daysAgo: number, vid: string) => view.run(utcDay(daysAgo), 'live', vid, 0, 0, iso(daysAgo));
+    return { db, env, human, noJs, view, flags };
+  }
+
+  it('загрузка карточки без маячка — не человек: превью ссылок не в счёт', async () => {
+    // письмо владельца 09.12.2026: «просмотров карточек» стало в десятки раз
+    // больше за месяц. Причина — медиакит считал строки stat_item_views без
+    // джойна с маячком: каждое превью ссылки на /item в мессенджере (браузерный
+    // User-Agent, JavaScript не исполняется) попадало в «людей»
+    const { env, human, noJs } = fx();
+    human(1, 'person1');
+    noJs(1, 'tg-preview1');
+    noJs(1, 'tg-preview2');
+    expect(await countHumanItemViews(env, 30), 'человек один, превью — не люди').toBe(1);
+  });
+
+  it('роботы, владелец и браузерные автоматы не входят', async () => {
+    const { env, human, view, flags, db } = fx();
+    human(2, 'person1');
+    view.run(utcDay(2), 'live', 'bot', 1, 0, iso(2));            // робот по User-Agent
+    view.run(utcDay(2), 'live', 'owner', 0, 1, iso(2));          // визит владельца
+    db.prepare('INSERT INTO stat_js (day, vid) VALUES (?,?)').run(utcDay(2), 'farm');
+    flags.run(utcDay(2), 'farm', 4, 'webdriver,tz', iso(2));     // ферма с маячком
+    view.run(utcDay(2), 'live', 'farm', 0, 0, iso(2));
+    expect(await countHumanItemViews(env, 30)).toBe(1);
+  });
+
+  it('окно 30 суток: старое остаётся в отчёте, но не в медиаките', async () => {
+    const { env, human } = fx();
+    human(5, 'recent');
+    human(40, 'old'); // заявка создана 40 дней назад, просмотр тоже давний
+    expect(await countHumanItemViews(env, 30), 'медиакит — только окно').toBe(1);
+    const rep = await listMostViewed(env, 10);
+    expect(rep[0]!.views, 'отчёт «Самые просматриваемые» — за всё время хранения').toBe(2);
+  });
+
+  it('число медиакита равно сумме живых просмотров отчёта за окно', async () => {
+    const { env, human, noJs } = fx();
+    human(1, 'a'); human(1, 'b'); human(3, 'c'); noJs(2, 'p');
+    const rep = await listMostViewed(env, 10);
+    expect(rep[0]!.views, 'отчёт без окна: три человека').toBe(3);
+    expect(await countHumanItemViews(env, 30), 'то же число за 30 дней').toBe(rep[0]!.views);
+    expect(await countHumanItemViews(env, 2), 'окно 2 суток — только свежие').toBe(2);
   });
 });

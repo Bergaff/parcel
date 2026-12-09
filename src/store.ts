@@ -602,6 +602,26 @@ export async function listAdminBoard(
   return withHumanViews(env, ((res.results ?? []) as unknown as Array<Record<string, unknown>>).map(mapRow));
 }
 
+/** «Просмотры карточек людьми» для медиакита — те же «люди», что в отчёте
+ *  «Самые просматриваемые»: визит, подтверждённый JS-маячком (LIVE_JOIN),
+ *  без роботов, без визитов владельца и без браузерных автоматов. Окно —
+ *  последние `days` суток, как у соседней плитки «новых заявок за 30 дней».
+ *  До 0.4.85 медиакит считал это число без джойна с маячком и вообще без
+ *  окна: превью ссылок в мессенджерах и прочие загрузки /item без
+ *  JavaScript попадали в «людей», а счётчик рос бесконечно («накапливаются
+ *  с момента включения»), из-за чего разница за месяц выглядела как
+ *  кратный рост аудитории (письмо владельца 09.12.2026). */
+export async function countHumanItemViews(env: Env, days = 30): Promise<number> {
+  const window = Math.max(1, Math.floor(days));
+  const row = await env.DB.prepare(
+    `SELECT COUNT(*) AS v FROM stat_item_views v
+       ${LIVE_JOIN}
+      WHERE v.bot = 0 AND v.own = 0
+        AND datetime(v.ts) >= datetime('now', '-${window} days')`
+  ).first<Record<string, unknown> | null>().catch(() => null);
+  return Number(row?.v ?? 0);
+}
+
 /**
  * Просмотры заявок людьми в строках вкладки «на доске» — те же числа, что в
  * отчёте «Самые просматриваемые» (stat_item_views + LIVE_JOIN). Владелец

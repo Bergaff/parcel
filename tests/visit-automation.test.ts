@@ -200,13 +200,17 @@ describe('живые агрегаты режут автоматов', () => {
     expect(stats.daily.every((d) => d.auto === 0)).toBe(true);
   });
 
-  it('«просмотров карточек людьми» в медиаките — SQL режет автоматов', async () => {
+  it('«просмотров карточек людьми» в медиаките — SQL режет автоматов и считает только людей с маячком', async () => {
     const { env, calls } = recEnv();
     await gatherMediaStats(env).catch(() => undefined);
     const q = calls.find((c) => /FROM stat_item_views/.test(c.sql));
     expect(q).toBeTruthy();
     expect(q!.sql).toContain('stat_js_flags');
-    expect(q!.sql).toMatch(/iv\.bot = 0 AND iv\.own = 0/);
+    expect(q!.sql).toMatch(/v\.bot = 0 AND v\.own = 0/);
+    // без джойна с маячком в «людей» попадали превью ссылок в мессенджерах
+    // (загрузка /item без JavaScript) — причина письма владельца 09.12.2026
+    expect(q!.sql).toContain('JOIN stat_js j ON j.day = v.day AND j.vid = v.vid');
+    expect(q!.sql, 'окно 30 суток, а не «за всё время»').toContain(`'-30 days'`);
   });
 });
 

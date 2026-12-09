@@ -807,7 +807,7 @@ app.get('/mediakit', async (c) => {
       onBoard: s.onBoard.offer + s.onBoard.request,
       last30Arrived: s.last30.arrived,
       last30Cities: s.last30.cities,
-      viewsTotal: s.viewsTotal,
+      views30: s.views30,
     })).catch(() => null);
     const audience = await gatherVisitStats(c.env, days);
     // вторая цифра аудитории — из Яндекс.Метрики, вносит владелец в админке
