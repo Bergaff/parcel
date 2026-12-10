@@ -854,15 +854,8 @@ app.get('/mediakit', async (c) => {
     // диагностика когорт (рычаг №4): таблица признаков по странам. Сбой
     // диагностики не должен ронять страницу — секция просто не печатается.
     const cohorts = await diagnoseCountryCohorts(c.env, days).catch(() => []);
-    // действия людей (копирование ссылки, «поделиться», приход по дайджесту)
-    // и подписки на направления — отдельные секции; сбой не роняет страницу
-    const [actions, watch] = await Promise.all([
-      gatherActionStats(c.env, days).catch(() => null),
-      gatherWatchStats(c.env, days).catch(() => null),
-    ]);
     return c.html(renderAudiencePage({
-      audience, board, cohorts, actions: actions ?? undefined, watch: watch ?? undefined,
-      ownExcluded: getCookie(c.req.raw, OWN_COOKIE) === '1',
+      audience, board, cohorts, ownExcluded: getCookie(c.req.raw, OWN_COOKIE) === '1',
       external: externalFor(external, days),
     }));
   } catch (e) {
@@ -991,6 +984,23 @@ app.post('/api/admin/metrika-check', async (c) => {
    посетителями, а заявки с китайскими городами на доске есть). Если когорта
    доказанно не живая, владелец вписывает код страны здесь — срез действует
    сразу, без деплоя, и раскрыт сноской в /mediakit. */
+
+/* ---------------- Действия людей и подписки на направления ---------------- */
+/* Внутренние цифры вовлечения: сколько раз копировали ссылку и жали
+   «поделиться», сколько подписок на направления (/watch), сколько дайджестов
+   доставлено и сколько людей по ним пришло. До 0.4.89 это печаталось в
+   /mediakit — владелец перенёс в админку (вкладка «аудитория»): медиакит
+   остаётся витриной для рекламодателя, а эти цифры рабочие. Доступ — тот же
+   админский ключ (app.use('/api/admin/*')). */
+app.get('/api/admin/engagement', async (c) => {
+  const daysRaw = Number(c.req.query('days') ?? 7);
+  const days = [1, 7, 30].includes(daysRaw) ? daysRaw : 7;
+  const [actions, watch] = await Promise.all([
+    gatherActionStats(c.env, days),
+    gatherWatchStats(c.env, days),
+  ]);
+  return c.json({ days, generatedAt: new Date().toISOString(), actions, watch });
+});
 
 app.get('/api/admin/excluded-countries', async (c) => {
   const list = parseExcludedCountries(await getSetting(c.env, EXCLUDED_COUNTRIES_KEY).catch(() => null));

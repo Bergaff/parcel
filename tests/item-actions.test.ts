@@ -37,6 +37,8 @@ import {
   gatherActionStats, isClientActionKind, OWN_COOKIE, renderAudiencePage, trackItemAction, WATCH_SRC,
 } from '../src/visit-stats';
 import { gatherWatchStats, logRouteDigest, watchRoute } from '../src/store';
+import { mediaCookieValue } from '../src/mediakit';
+import { readFileSync as readText } from 'node:fs';
 
 const APP_JS = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
 const SSR = readFileSync(new URL('../src/ssr.ts', import.meta.url), 'utf8');
@@ -576,20 +578,18 @@ describe.skipIf(!Sqlite)('logRouteDigest и gatherWatchStats (SQL исполня
     expect(h.db.prepare('SELECT COUNT(*) AS n FROM route_watchers').get()).toMatchObject({ n: 1 });
   });
 
-  it('подписок нет — нули и честный текст на странице', async () => {
+  it('подписок нет — нули (вкладка «аудитория» печатает честную пустоту)', async () => {
     const h = sqlEnv();
     const s = await gatherWatchStats(h.env, 7);
     expect(s).toMatchObject({ watchers: 0, adminWatchers: 0, routes: 0, digestsSent: 0, dropped: 0, top: [] });
-    const html = renderAudiencePage({ audience: base, board: null, watch: s });
-    expect(html).toContain('Подписок пока нет');
-    expect(html).toContain('/watch Варшава Минск');
   });
 });
 
 /* ------------------------------------------------------------------ */
-/* Страница «Статистика аудитории»                                     */
+/* Куда переехали цифры: админка вместо медиакита (0.4.89)             */
 /* ------------------------------------------------------------------ */
 
+/** Снимок аудитории для проверки рендерера страницы /mediakit. */
 const base: AudienceStats = {
   days: 7, generatedAt: '2026-12-19T09:00:00Z', coveredDays: 7, avgUniques: 80, views: 900,
   rawViews: 20000, uniquesSum: 560, pagesPerVisitor: '1,6', botsFiltered: 19000,
@@ -606,73 +606,120 @@ const base: AudienceStats = {
   bot: { total: 60, active: 15, groups: 8, privates: 52 },
 };
 
-describe('страница аудитории: действия людей и подписки', () => {
-  it('числа и разбивка исходов печатаются', () => {
-    const html = renderAudiencePage({
-      audience: base,
-      board: null,
-      actions: {
-        days: 7,
-        copy: { events: 12, people: 9 }, copyOk: { events: 10, people: 8 },
-        share: { events: 5, people: 4 }, shareSystem: { events: 3, people: 3 }, shareCopy: { events: 2, people: 1 },
-        watchArrivals: { events: 6, people: 4 }, watchClicks: { events: 5, people: 4 },
-        watchStart: { events: 7, people: 6 },
-      },
-    });
-    expect(html).toContain('Действия людей на карточках');
-    expect(html).toContain('раз скопировали ссылку · 9 человек');
-    expect(html).toContain('нажали «поделиться» · 4 человека');
-    expect(html).toContain('пришли по дайджесту подписки · 6 раз');
-    // разбивка исходов: 10 в буфер из 12, 2 без буфера
-    expect(html).toContain('из 12 копирований ссылки 10 раз она ушла в буфер обмена');
-    expect(html).toContain('2 раза браузер буфер не дал');
-    expect(html).toContain('3 раза сработал системный шеринг');
-    // честность: нажатие не равно отправке
-    expect(html).toContain('Нажатие кнопки не равно отправке в чат');
+const INDEX_HTML = readText(new URL('../public/index.html', import.meta.url), 'utf8');
+
+/** SQLite-окружение с доступами: админский ключ и пара медиакита. */
+function authedEnv() {
+  const h = sqlEnv({
+    ADMIN_API_TOKEN: 'testkey',
+    MEDIA_LOGIN: 'partner',
+    MEDIA_PASSWORD: 's3cret',
+  } as Partial<Env>);
+  return h;
+}
+
+describe('GET /api/admin/engagement — цифры для вкладки «аудитория»', () => {
+  const URL_API = 'https://pop-utka.app/api/admin/engagement';
+  const ADMIN = { Authorization: 'Bearer testkey' };
+
+  it('без админского ключа — 401: рабочие цифры не публичные', async () => {
+    const { env } = authedEnv();
+    expect((await callWorker(env, URL_API)).status).toBe(401);
   });
 
-  it('блок подписок: подписчики, направления, доставка, переходы и воронка кнопки', () => {
-    const html = renderAudiencePage({
-      audience: base,
-      board: null,
-      actions: {
-        days: 7,
-        copy: { events: 0, people: 0 }, copyOk: { events: 0, people: 0 },
-        share: { events: 0, people: 0 }, shareSystem: { events: 0, people: 0 }, shareCopy: { events: 0, people: 0 },
-        watchArrivals: { events: 4, people: 3 }, watchClicks: { events: 3, people: 3 },
-        watchStart: { events: 9, people: 8 },
-      },
-      watch: {
-        watchers: 6, adminWatchers: 1, routes: 9, newRoutes7: 2,
-        top: [{ from: 'Варшава', to: 'Минск', watchers: 4 }],
-        digestsSent: 5, digestChats: 5, digestRoutes: 7, digestItems: 18, dropped: 1,
-      },
-    });
-    expect(html).toContain('Подписки на направления (/watch)');
-    expect(html).toContain('подписчиков (чатов, без админов)');
-    expect(html).toContain('>6</b>');
-    expect(html).toContain('Варшава → Минск');
-    expect(html).toContain('доставлено 5 сообщений 5 подписчикам');
-    expect(html).toContain('7 направлений и 18 заявок');
-    expect(html).toContain('По ссылкам дайджеста пришли 3 человека');
-    expect(html).toContain('Чатов потеряно (человек заблокировал бота): 1');
-    expect(html).toContain('Ваших собственных (админских) подписок — 1');
-    expect(html).toContain('Кнопку «подписаться на направление» на карточке за период нажали 9 раз');
+  it('период 1/7/30 проходит, мусор возвращается к 7 дням', async () => {
+    const { env } = authedEnv();
+    for (const days of [1, 7, 30]) {
+      const res = await callWorker(env, `${URL_API}?days=${days}`, { headers: ADMIN });
+      expect(res.status).toBe(200);
+      expect((await res.json() as { days: number }).days).toBe(days);
+    }
+    const junk = await callWorker(env, `${URL_API}?days=9999`, { headers: ADMIN });
+    expect((await junk.json() as { days: number }).days, 'неизвестный период — неделя').toBe(7);
   });
 
-  it('без данных действия и подписки не печатаются: страница работает и со старым снимком', () => {
+  it('отдаёт действия и подписки, посчитанные по настоящим данным', async () => {
+    const h = authedEnv();
+    const day = utcDay(0);
+    h.live('p1', day); h.live('p2', day); h.live('botv', day, { bot: true });
+    h.act('p1', day, 'copy');
+    h.act('p2', day, 'copy_prompt');
+    h.act('p1', day, 'share');
+    h.act('p1', day, 'watch_click');
+    h.act('botv', day, 'copy', 'l1', { bot: 1 });
+    await watchRoute(h.env, '100', 'Варшава', 'Минск');
+    await watchRoute(h.env, '200', 'Брест', 'Люблин');
+    await watchRoute(h.env, '42', 'Минск', 'Вильнюс'); // админ бота
+    await logRouteDigest(h.env, { chatId: '100', routes: 1, items: 3, ok: true });
+    await logRouteDigest(h.env, { chatId: '200', routes: 1, items: 1, ok: false });
+    // доставка трёхдневной давности: в окне недели видна, в окне суток — нет
+    h.db.prepare('INSERT INTO route_digest_sends (day, chat_id, routes, items, ok, ts) VALUES (?,?,?,?,?,?)')
+      .run(utcDay(3), '100', 1, 2, 1, iso(3));
+
+    const res = await callWorker(h.env, `${URL_API}?days=7`, { headers: ADMIN });
+    const data = await res.json() as {
+      days: number;
+      actions: { copy: { events: number; people: number }; share: { events: number }; watchClicks: { events: number } };
+      watch: { watchers: number; adminWatchers: number; routes: number; digestsSent: number; dropped: number; top: Array<{ from: string; to: string; watchers: number }> };
+    };
+    expect(data.days).toBe(7);
+    expect(data.actions.copy, 'робот не в людях').toEqual({ events: 2, people: 2 });
+    expect(data.actions.share).toEqual({ events: 1, people: 1 });
+    expect(data.actions.watchClicks).toEqual({ events: 1, people: 1 });
+    expect(data.watch.watchers, 'админы не в счёт').toBe(2);
+    expect(data.watch.adminWatchers).toBe(1);
+    expect(data.watch.routes).toBe(2);
+    expect(data.watch.digestsSent, 'доставка сегодня и три дня назад').toBe(2);
+    expect(data.watch.dropped).toBe(1);
+    // при равном числе подписчиков порядок стабильный — по названию направления
+    expect(data.watch.top).toEqual([
+      { from: 'Брест', to: 'Люблин', watchers: 1 },
+      { from: 'Варшава', to: 'Минск', watchers: 1 },
+    ]);
+
+    // окно периода действует и на журнал доставки, а не только на действия
+    const day1 = await callWorker(h.env, `${URL_API}?days=1`, { headers: ADMIN });
+    const d1 = await day1.json() as { days: number; watch: { digestsSent: number } };
+    expect(d1.days).toBe(1);
+    expect(d1.watch.digestsSent, 'трёхдневная доставка за сутки не видна').toBe(1);
+  });
+});
+
+describe('/mediakit — витрина рекламодателя без рабочих цифр', () => {
+  it('страница не печатает перенесённые секции и говорит, где они', async () => {
+    const h = authedEnv();
+    const cookie = `media=${await mediaCookieValue('partner', 's3cret')}`;
+    const res = await callWorker(h.env, 'https://pop-utka.app/mediakit', { headers: { cookie } });
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html, 'страница аудитории на месте').toContain('Статистика аудитории');
+    expect(html, 'действия людей уехали в админку').not.toContain('<h2 class="rule-head">Действия людей на карточках</h2>');
+    expect(html, 'подписки уехали в админку').not.toContain('<h2 class="rule-head">Подписки на направления (/watch)</h2>');
+    expect(html).toContain('видны в админке, вкладка «аудитория»');
+  });
+
+  it('рендерер страницы больше не принимает эти данные', () => {
     const html = renderAudiencePage({ audience: base, board: null });
-    // секций нет вовсе (заголовки), а методика про них рассказывает и без данных
-    expect(html).not.toContain('<h2 class="rule-head">Действия людей на карточках</h2>');
-    expect(html).not.toContain('<h2 class="rule-head">Подписки на направления (/watch)</h2>');
+    expect(html).not.toContain('Действия людей на карточках</h2>');
+    expect(html).not.toContain('Подписки на направления (/watch)</h2>');
     expect(html).toContain('Статистика аудитории');
   });
+});
 
-  it('методика объясняет, что считается', () => {
-    const html = renderAudiencePage({ audience: base, board: null });
-    expect(html).toContain('маячок /api/item-action');
-    expect(html).toContain('?src=watch');
-    expect(html).toContain('watch_start');
-    expect(html).toContain('Подписки администраторов бота (ADMIN_IDS) в цифры не входят');
+describe('вкладка «аудитория» в админке', () => {
+  it('кнопка вкладки есть рядом с «итоги»', () => {
+    expect(INDEX_HTML).toContain('<button id="admin-tab-audience" class="admin-tab" type="button">аудитория</button>');
+  });
+
+  it('app.js спрашивает /api/admin/engagement с периодом и рисует обе карточки', () => {
+    expect(APP_JS).toContain("adminApi(`/api/admin/engagement?days=${adminAudienceDays}`)");
+    expect(APP_JS).toContain("switchAdminTab('audience')");
+    expect(APP_JS).toContain('Действия людей на карточках');
+    expect(APP_JS).toContain('Подписки на направления (/watch)');
+    expect(APP_JS).toContain('Нажатие «поделиться» не равно отправке в чат');
+    expect(APP_JS).toContain('Telegram не сообщает, прочитано ли сообщение');
+    expect(APP_JS).toContain('Подписок пока нет');
+    // периоды те же, что на странице аудитории: 24 часа / 7 / 30 дней
+    expect(APP_JS).toContain("seg(1, '24 часа'), seg(7, '7 дней'), seg(30, '30 дней')");
   });
 });

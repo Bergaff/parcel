@@ -1397,6 +1397,10 @@ async function loadAdmin() {
     await renderAdminStats();
     return;
   }
+  if (adminTab === 'audience') {
+    await renderAdminAudience();
+    return;
+  }
   if (adminTab === 'forum') {
     await renderAdminForum();
     return;
@@ -3321,6 +3325,7 @@ function switchAdminTab(tab) {
   $('#admin-tab-dupes').classList.toggle('on', tab === 'dupes');
   $('#admin-tab-rejected').classList.toggle('on', tab === 'rejected');
   $('#admin-tab-stats').classList.toggle('on', tab === 'stats');
+  $('#admin-tab-audience').classList.toggle('on', tab === 'audience');
   $('#admin-tab-forum').classList.toggle('on', tab === 'forum');
   $('#admin-tab-seo').classList.toggle('on', tab === 'seo');
   $('#admin-tab-settings').classList.toggle('on', tab === 'settings');
@@ -3474,6 +3479,151 @@ async function adminSeoCheck(path) {
     seoBusy = false;
     await renderAdminSeo();
   }
+}
+
+/* ---------- аудитория: действия людей и подписки на направления ---------- */
+
+/* Рабочие цифры вовлечения: что люди делают с заявкой — копируют ссылку, жмут
+   «поделиться», подписываются на направление и приходят по еженедельному
+   дайджесту. До 0.4.89 они печатались в /mediakit, владелец перенёс их в
+   админку: медиакит остаётся витриной для рекламодателя. Числа отдаёт
+   /api/admin/engagement (src/index.ts → gatherActionStats, gatherWatchStats);
+   «люди» в них те же, что в медиаките: маячок исполнен, проверка сигналами
+   пройдена, без роботов, визитов владельца и браузерных автоматов. */
+let adminAudienceDays = 7;
+
+function audiencePeriod(days) {
+  const d = Number(days);
+  return d === 1 ? '24 часа' : `${d} ${plural(d, 'день', 'дня', 'дней')}`;
+}
+
+/** Таблица вкладки: строки [показатель, раз, человек]; null в числе — «—». */
+function audienceTable(head, rows) {
+  return el('table', { class: 'stats-table stats-table-wide' }, [
+    el('thead', {}, [el('tr', {}, head.map((h) => el('th', { text: h })))]),
+    el('tbody', {}, rows.map((r) => el('tr', {}, [
+      el('th', { scope: 'row', text: r[0] }),
+      el('td', { class: 'mono', text: r[1] == null ? '—' : String(r[1]) }),
+      ...(head.length > 2 ? [el('td', { class: 'mono', text: r[2] == null ? '—' : String(r[2]) })] : []),
+    ]))),
+  ]);
+}
+
+/** Действия на карточке: копирование ссылки, «поделиться», уход в бота. */
+function audienceActionsBox(a, days) {
+  if (!a) return null;
+  const ev = (o) => Number((o && o.events) || 0);
+  const pp = (o) => Number((o && o.people) || 0);
+  const copyRest = Math.max(0, ev(a.copy) - ev(a.copyOk));
+  const shareSystem = ev(a.shareSystem);
+  const shareCopy = ev(a.shareCopy);
+  const shareRest = Math.max(0, ev(a.share) - shareSystem - shareCopy);
+  const nodes = [
+    el('h3', { class: 'match-history-head', text: 'Действия людей на карточках' }),
+    el('p', {
+      class: 'admin-contact',
+      text: `За ${audiencePeriod(days)}: ссылку скопировали ${ev(a.copy)} ${plural(ev(a.copy), 'раз', 'раза', 'раз')} (${pp(a.copy)} ${plural(pp(a.copy), 'человек', 'человека', 'человек')}), `
+        + `«поделиться» нажали ${ev(a.share)} ${plural(ev(a.share), 'раз', 'раза', 'раз')} (${pp(a.share)} ${plural(pp(a.share), 'человек', 'человека', 'человек')}).`,
+    }),
+    audienceTable(['действие', 'раз', 'человек'], [
+      ['Скопировали ссылку', ev(a.copy), pp(a.copy)],
+      ['— ссылка ушла в буфер обмена', ev(a.copyOk), pp(a.copyOk)],
+      ['— копировали из окна (буфер не дали)', copyRest, null],
+      ['Нажали «поделиться»', ev(a.share), pp(a.share)],
+      ['— сработал системный шеринг', shareSystem, pp(a.shareSystem)],
+      ['— текст объявления ушёл в буфер', shareCopy, pp(a.shareCopy)],
+      ['— копировали текст из окна', shareRest, null],
+      ['Нажали «подписаться на направление»', ev(a.watchStart), pp(a.watchStart)],
+      ['Пришли по дайджесту подписки', ev(a.watchArrivals), pp(a.watchArrivals)],
+      ['— из них на карточку заявки', ev(a.watchClicks), pp(a.watchClicks)],
+    ]),
+    el('p', {
+      class: 'form-note',
+      text: 'Нажатие «поделиться» не равно отправке в чат: системный диалог можно отменить, а браузер и Telegram о факте пересылки не сообщают — поэтому виден исход нажатия (шеринг, буфер, окно), а не «сколько раз отправили». Кнопка «поделиться» показывается только на телефоне, так что её нажатия почти все мобильные. Клик по «подписаться на направление» — уход в бота, а не подписка: подписка появляется, когда человек дошёл до бота и задал направление. Считаются только люди: без роботов, ваших визитов (кука «не считать мои визиты» в /mediakit) и браузерных автоматов, одно действие человека на одну заявку в сутки — один раз. Сырые данные действий хранятся 400 дней.',
+    }),
+  ];
+  return el('section', { class: 'admin-card' }, nodes);
+}
+
+/** Подписки на направления (/watch) и доставка еженедельного дайджеста. */
+function audienceWatchBox(w, a, days) {
+  if (!w) return null;
+  const head = [
+    el('h3', { class: 'match-history-head', text: 'Подписки на направления (/watch)' }),
+  ];
+  if (Number(w.watchers || 0) === 0 && Number(w.adminWatchers || 0) === 0) {
+    head.push(el('p', {
+      class: 'empty-note',
+      text: 'Подписок пока нет: команда /watch Варшава Минск работает в личном диалоге с ботом, дайджест новых заявок направления уходит по понедельникам. Цифры появятся после первой подписки.',
+    }));
+    return el('section', { class: 'admin-card' }, head);
+  }
+  head.push(el('p', {
+    class: 'admin-contact',
+    text: `Подписчиков (чатов, без админов): ${Number(w.watchers || 0)}, направлений: ${Number(w.routes || 0)}. `
+      + `За ${audiencePeriod(days)} доставлено ${Number(w.digestsSent || 0)} ${plural(Number(w.digestsSent || 0), 'дайджест', 'дайджеста', 'дайджестов')}.`,
+  }));
+  head.push(audienceTable(['показатель', 'число'], [
+    ['Подписчиков (чатов, без админов)', Number(w.watchers || 0)],
+    ['Направлений под наблюдением', Number(w.routes || 0)],
+    ['Новых подписок за 7 дней', Number(w.newRoutes7 || 0)],
+    ['Дайджестов доставлено за период', Number(w.digestsSent || 0)],
+    ['— получателей', Number(w.digestChats || 0)],
+    ['— направлений в них', Number(w.digestRoutes || 0)],
+    ['— заявок в них', Number(w.digestItems || 0)],
+    ['Пришли по дайджесту: человек', a ? Number((a.watchArrivals && a.watchArrivals.people) || 0) : null],
+    ['— переходов', a ? Number((a.watchArrivals && a.watchArrivals.events) || 0) : null],
+    ['— из них на карточку заявки', a ? Number((a.watchClicks && a.watchClicks.events) || 0) : null],
+    ['Чатов потеряно (заблокировали бота)', Number(w.dropped || 0)],
+    ['Админских подписок (в цифры не входят)', Number(w.adminWatchers || 0)],
+  ]));
+  const top = Array.isArray(w.top) ? w.top : [];
+  if (top.length > 0) {
+    head.push(audienceTable(['направление', 'подписчиков'], top.map((r) => [
+      `${r.from || '?'} → ${r.to || '?'}`, Number(r.watchers || 0),
+    ])));
+  }
+  head.push(el('p', {
+    class: 'form-note',
+    text: '«Смотрят» измеряется переходами: Telegram не сообщает, прочитано ли сообщение, поэтому ссылки дайджеста несут метку ?src=watch и считаются люди, пришедшие на карточку или на доску направления. Доставленные дайджесты и переходы по ним — разные числа. Подписки администраторов бота (ADMIN_IDS) в «подписчиков» не входят и показаны отдельной строкой: вы проверяете команду сами. Чат, заблокировавший бота, теряет подписки — рассылка в мёртвые диалоги не копится.',
+  }));
+  return el('section', { class: 'admin-card' }, head);
+}
+
+async function renderAdminAudience() {
+  const listEl = $('#admin-list');
+  $('#admin-count').textContent = 'Аудитория: что люди делают с заявкой и сколько подписок на направления.';
+  listEl.replaceChildren(el('p', { class: 'empty-note', text: 'считаю…' }));
+  let data;
+  try {
+    const res = await adminApi(`/api/admin/engagement?days=${adminAudienceDays}`);
+    if (!res.ok) throw new Error('network');
+    data = await res.json();
+  } catch {
+    listEl.replaceChildren(el('p', {
+      class: 'empty-note',
+      text: 'Не получилось загрузить. Проверьте связь и нажмите «обновить».',
+    }));
+    return;
+  }
+  const days = Number((data && data.days) || adminAudienceDays);
+  const seg = (value, label) => el('button', {
+    class: `btn btn-sm seg-btn${days === value ? ' btn-ink' : ' btn-line'}`,
+    type: 'button',
+    text: label,
+    onclick: () => { adminAudienceDays = value; renderAdminAudience(); },
+  });
+  listEl.replaceChildren();
+  listEl.append(el('div', { class: 'admin-card-actions' }, [seg(1, '24 часа'), seg(7, '7 дней'), seg(30, '30 дней')]));
+  const actions = audienceActionsBox(data.actions, days);
+  if (actions) listEl.append(actions);
+  const watch = audienceWatchBox(data.watch, data.actions, days);
+  if (watch) listEl.append(watch);
+  listEl.append(el('p', { class: 'form-note' }, [
+    'Посетители, география, устройства, источники, сверка с Яндекс.Метрикой и диагностика когорт — на странице ',
+    el('a', { href: '/mediakit', text: 'статистика аудитории' }),
+    ' (вход по логину и паролю медиакита).',
+  ]));
 }
 
 /* ---------- настройки: доступ партнёров к статистике ---------- */
@@ -3800,6 +3950,7 @@ function bindAdmin() {
   $('#admin-tab-dupes').addEventListener('click', () => switchAdminTab('dupes'));
   $('#admin-tab-rejected').addEventListener('click', () => switchAdminTab('rejected'));
   $('#admin-tab-stats').addEventListener('click', () => switchAdminTab('stats'));
+  $('#admin-tab-audience').addEventListener('click', () => switchAdminTab('audience'));
   $('#admin-tab-forum').addEventListener('click', () => switchAdminTab('forum'));
   $('#admin-tab-seo').addEventListener('click', () => switchAdminTab('seo'));
   $('#admin-tab-settings').addEventListener('click', () => switchAdminTab('settings'));

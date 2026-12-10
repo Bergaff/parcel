@@ -75,6 +75,9 @@ const server = {
   farArchivedStub: 0, // >0 — сервер говорит «все аномальные уже в архиве»
   matchHidden: [] as Array<{ key: string; label: string }>,
   autoStatsGets: 0,                 // сколько раз вкладка «итоги» спросила счётчики автоодобрения
+  engagementGets: 0,                // сколько раз вкладка «аудитория» спросила действия и подписки
+  engagementDays: 0,                // с каким периодом спросила (?days=)
+  engagementOver: null as Loose | null, // подмена ответа /api/admin/engagement
   autoStatsQuery: '',               // с каким окном (days) спросили
   autoStatsOver: null as Loose | null, // подменить сводку (пустые счётчики, сбой)
   statsDays: null as Loose[] | null, // подменить ряд суток потока (медиана недели)
@@ -399,6 +402,34 @@ function makeFetch(calls: string[]) {
                 { key: 'docs', label: 'Документы', total: 40, offers: 30, requests: 10, last30: 12 },
               ],
               other: { key: 'other', label: 'Прочее (без ключевых слов)', total: 60, offers: 50, requests: 10, last30: 20 },
+            },
+          },
+        };
+      }
+      if (path === '/api/admin/engagement') {
+        server.engagementGets += 1;
+        server.engagementDays = Number(q.get('days') ?? 7);
+        if (server.engagementOver) {
+          // сценарий сбоя: статус вместо тела (как у auto-stats)
+          if (server.engagementOver.status) return server.engagementOver as StubResult;
+          return { body: server.engagementOver };
+        }
+        return {
+          body: {
+            days: server.engagementDays,
+            generatedAt: '2026-12-19T10:00:00.000Z',
+            actions: {
+              days: server.engagementDays,
+              copy: { events: 12, people: 9 }, copyOk: { events: 10, people: 8 },
+              share: { events: 6, people: 5 }, shareSystem: { events: 3, people: 3 },
+              shareCopy: { events: 2, people: 1 },
+              watchArrivals: { events: 6, people: 4 }, watchClicks: { events: 5, people: 4 },
+              watchStart: { events: 7, people: 6 },
+            },
+            watch: {
+              watchers: 6, adminWatchers: 1, routes: 9, newRoutes7: 2,
+              top: [{ from: 'Варшава', to: 'Минск', watchers: 4 }, { from: 'Брест', to: 'Люблин', watchers: 2 }],
+              digestsSent: 5, digestChats: 5, digestRoutes: 7, digestItems: 18, dropped: 1,
             },
           },
         };
@@ -2363,5 +2394,111 @@ describe('маячок действий: копирование ссылки, «
     expect(beaconsFrom(mark)).toEqual(['GET /api/item-action?k=copy&id=srv1']);
     holder.remove();
     await goto('/');
+  });
+});
+
+/* ---------- вкладка «аудитория»: действия людей и подписки (0.4.89) ---------- */
+
+/**
+ * Владелец перенёс эти цифры из /mediakit в админку: медиакит — витрина для
+ * рекламодателя, а копирования ссылки, «поделиться», подписки на направления и
+ * переходы по дайджесту — рабочие цифры. Проверяем поведение вкладки: запрос с
+ * периодом, таблицы, переключение периода, честные оговорки и пустой случай.
+ */
+describe('вкладка «аудитория»', () => {
+  const audienceText = () => (byId('admin-list').textContent || '');
+  const rows = () => Array.from(win.document.querySelectorAll('#admin-list table tbody tr'))
+    .map((tr) => Array.from(tr.children).map((td) => (td.textContent || '').trim()));
+
+  beforeAll(async () => {
+    if (byId('admin-panel').hidden) {
+      (byId('admin-key') as HTMLInputElement).value = ADMIN_KEY;
+      byId('admin-key-form').dispatchEvent(new win.Event('submit', { bubbles: true, cancelable: true }));
+      await settle(100);
+    }
+  });
+
+  it('забирает цифры с периодом 7 дней и печатает действия и подписки', async () => {
+    server.engagementGets = 0;
+    server.engagementOver = null;
+    byId('admin-tab-audience').click();
+    await settle(120);
+    expect(server.engagementGets).toBe(1);
+    expect(server.engagementDays).toBe(7);
+    expect(text('admin-count')).toContain('Аудитория:');
+    const t = audienceText();
+    expect(t).toContain('Действия людей на карточках');
+    expect(t).toContain('Подписки на направления (/watch)');
+    // действия: исход виден, а не только «нажали»
+    const table = rows();
+    expect(table).toContainEqual(['Скопировали ссылку', '12', '9']);
+    expect(table).toContainEqual(['— ссылка ушла в буфер обмена', '10', '8']);
+    expect(table).toContainEqual(['— копировали из окна (буфер не дали)', '2', '—']);
+    expect(table).toContainEqual(['Нажали «поделиться»', '6', '5']);
+    expect(table).toContainEqual(['— сработал системный шеринг', '3', '3']);
+    expect(table).toContainEqual(['— текст объявления ушёл в буфер', '2', '1']);
+    expect(table).toContainEqual(['— копировали текст из окна', '1', '—']);
+    expect(table).toContainEqual(['Нажали «подписаться на направление»', '7', '6']);
+    expect(table).toContainEqual(['Пришли по дайджесту подписки', '6', '4']);
+    // подписки: админы не в счёт, доставка и переходы отдельно
+    expect(table).toContainEqual(['Подписчиков (чатов, без админов)', '6']);
+    expect(table).toContainEqual(['Дайджестов доставлено за период', '5']);
+    expect(table).toContainEqual(['Пришли по дайджесту: человек', '4']);
+    expect(table).toContainEqual(['Чатов потеряно (заблокировали бота)', '1']);
+    expect(table).toContainEqual(['Админских подписок (в цифры не входят)', '1']);
+    expect(table).toContainEqual(['Варшава → Минск', '4']);
+    // честность методики
+    expect(t).toContain('Нажатие «поделиться» не равно отправке в чат');
+    expect(t).toContain('Telegram не сообщает, прочитано ли сообщение');
+    expect(t).toContain('?src=watch');
+    // ссылка на полную статистику аудитории осталась
+    expect((win.document.querySelector('#admin-list a[href="/mediakit"]') as HTMLAnchorElement | null), 'ссылка на /mediakit').not.toBeNull();
+  });
+
+  it('переключение периода перечитывает цифры', async () => {
+    server.engagementGets = 0;
+    const btn = Array.from(win.document.querySelectorAll('#admin-list button'))
+      .find((b) => (b.textContent || '').trim() === '30 дней') as HTMLElement | undefined;
+    expect(btn, 'кнопка периода «30 дней»').toBeTruthy();
+    btn!.click();
+    await settle(120);
+    expect(server.engagementGets).toBe(1);
+    expect(server.engagementDays).toBe(30);
+    expect(audienceText()).toContain('За 30 дней: ссылку скопировали 12 раз');
+  });
+
+  it('подписок нет — честная пустота, а не нули без объяснения', async () => {
+    server.engagementOver = {
+      days: 7,
+      generatedAt: '2026-12-19T10:00:00.000Z',
+      actions: {
+        days: 7,
+        copy: { events: 0, people: 0 }, copyOk: { events: 0, people: 0 },
+        share: { events: 0, people: 0 }, shareSystem: { events: 0, people: 0 }, shareCopy: { events: 0, people: 0 },
+        watchArrivals: { events: 0, people: 0 }, watchClicks: { events: 0, people: 0 },
+        watchStart: { events: 0, people: 0 },
+      },
+      watch: {
+        watchers: 0, adminWatchers: 0, routes: 0, newRoutes7: 0, top: [],
+        digestsSent: 0, digestChats: 0, digestRoutes: 0, digestItems: 0, dropped: 0,
+      },
+    };
+    byId('admin-tab-audience').click();
+    await settle(120);
+    const t = audienceText();
+    expect(t).toContain('Подписок пока нет');
+    expect(t).toContain('/watch Варшава Минск');
+    expect(t, 'таблицы подписок без данных не печатаем').not.toContain('Дайджестов доставлено за период');
+    server.engagementOver = null;
+  });
+
+  it('сбой API не оставляет пустую вкладку', async () => {
+    server.engagementOver = { status: 500 };
+    byId('admin-tab-audience').click();
+    await settle(120);
+    expect(audienceText()).toContain('Не получилось загрузить');
+    server.engagementOver = null;
+    byId('admin-tab-pending').click();
+    await settle(100);
   });
 });
