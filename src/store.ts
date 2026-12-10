@@ -10,7 +10,7 @@ import { nextRecurringDate } from './parser';
 // прошёл проверку сигналами. Отчёт просмотров заявок и колонка «просмотров»
 // вкладки «на доске» считают только таких — иначе число накручивают ползунки
 // с браузерными User-Agent без JavaScript.
-import { excludedCountries, excludedCountrySql, LIVE_JOIN } from './visit-stats';
+import { excludedCountries, excludedCountrySql, lastDays, LIVE_JOIN, type WatchStats } from './visit-stats';
 // IndexNow: очередь адресов на переиндексацию (см. src/indexnow.ts)
 import { boardPaths, listingPaths, queueListingChange, queuePaths } from './indexnow';
 
@@ -609,16 +609,29 @@ let routeWatchersReady: Promise<void> | null = null;
 export function ensureRouteWatchers(env: Env): Promise<void> {
   if (!routeWatchersReady) {
     routeWatchersReady = (async () => {
-      await env.DB.prepare(
-        `CREATE TABLE IF NOT EXISTS route_watchers (
-           chat_id TEXT NOT NULL,
-           from_lc TEXT NOT NULL,
-           to_lc TEXT NOT NULL,
-           from_city TEXT NOT NULL,
-           to_city TEXT NOT NULL,
-           created_at TEXT NOT NULL,
-           PRIMARY KEY (chat_id, from_lc, to_lc))`
-      ).run();
+      await env.DB.batch([
+        env.DB.prepare(
+          `CREATE TABLE IF NOT EXISTS route_watchers (
+             chat_id TEXT NOT NULL,
+             from_lc TEXT NOT NULL,
+             to_lc TEXT NOT NULL,
+             from_city TEXT NOT NULL,
+             to_city TEXT NOT NULL,
+             created_at TEXT NOT NULL,
+             PRIMARY KEY (chat_id, from_lc, to_lc))`
+        ),
+        // Доставка еженедельного дайджеста: одна строка на чат в сутки, ok=0 —
+        // Telegram ответил 403 (человек заблокировал бота), подписки сняты.
+        // Без этой таблицы «сколько подписок» видно, а «сколько дайджестов
+        // реально ушло и сколько чатов отвалилось» — нет (0.4.88).
+        env.DB.prepare(
+          `CREATE TABLE IF NOT EXISTS route_digest_sends (
+             day TEXT NOT NULL, chat_id TEXT NOT NULL,
+             routes INTEGER NOT NULL DEFAULT 0, items INTEGER NOT NULL DEFAULT 0,
+             ok INTEGER NOT NULL DEFAULT 1, ts TEXT NOT NULL,
+             PRIMARY KEY (day, chat_id))`
+        ),
+      ]);
     })();
     routeWatchersReady.catch(() => { routeWatchersReady = null; });
   }
@@ -666,6 +679,88 @@ export async function listWatchesForChat(env: Env, chatId: string): Promise<Rout
 export async function removeRouteWatcherChat(env: Env, chatId: string): Promise<void> {
   await ensureRouteWatchers(env);
   await env.DB.prepare('DELETE FROM route_watchers WHERE chat_id = ?').bind(chatId).run();
+}
+
+/** Записать доставку дайджеста (cron по понедельникам, sendRouteDigests).
+ *  Повторный прогон в тот же день не плодит строку: берём максимум по
+ *  направлениям/заявкам и «доставлено» перекрывает «не доставлено». */
+export async function logRouteDigest(
+  env: Env,
+  d: { chatId: string; routes: number; items: number; ok: boolean }
+): Promise<void> {
+  await ensureRouteWatchers(env);
+  const now = new Date();
+  await env.DB.prepare(
+    `INSERT INTO route_digest_sends (day, chat_id, routes, items, ok, ts)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(day, chat_id) DO UPDATE SET
+       routes = MAX(routes, excluded.routes), items = MAX(items, excluded.items),
+       ok = MAX(ok, excluded.ok), ts = excluded.ts`
+  ).bind(
+    now.toISOString().slice(0, 10), String(d.chatId),
+    Math.max(0, Math.floor(d.routes)), Math.max(0, Math.floor(d.items)),
+    d.ok ? 1 : 0, now.toISOString()
+  ).run();
+}
+
+/** Подписки на направления и доставка дайджестов — цифры для страницы
+ *  «Статистика аудитории» (0.4.88). Подписки администраторов бота (ADMIN_IDS)
+ *  считаются отдельно и в «подписчиков» не входят: владелец проверяет команду
+ *  сам, а вопрос был «сколько /watch прописали и смотрят (админы не в счёт)». */
+export async function gatherWatchStats(env: Env, days = 7): Promise<WatchStats> {
+  await ensureRouteWatchers(env);
+  const period = Math.max(1, Math.floor(days));
+  const from = lastDays(period)[0]!;
+  // ADMIN_IDS — числа; всё, что не число, в SQL не пускаем (срежем мусор)
+  const adminIds = admins(env).filter((id) => /^\d+$/.test(id.trim())).map((id) => id.trim());
+  const holes = adminIds.map(() => '?').join(', ');
+  const notAdmin = adminIds.length > 0 ? `AND chat_id NOT IN (${holes})` : '';
+  const onlyAdmin = adminIds.length > 0 ? `WHERE chat_id IN (${holes})` : 'WHERE 0';
+  const peopleRes = adminIds.length > 0
+    ? await env.DB.prepare(
+      `SELECT COUNT(DISTINCT chat_id) AS chats, COUNT(*) AS routes,
+              SUM(CASE WHEN datetime(created_at) >= datetime('now', '-7 days') THEN 1 ELSE 0 END) AS fresh
+       FROM route_watchers WHERE 1 = 1 ${notAdmin}`
+    ).bind(...adminIds).first()
+    : await env.DB.prepare(
+      `SELECT COUNT(DISTINCT chat_id) AS chats, COUNT(*) AS routes,
+              SUM(CASE WHEN datetime(created_at) >= datetime('now', '-7 days') THEN 1 ELSE 0 END) AS fresh
+       FROM route_watchers`
+    ).first();
+  const [adminRes, topRes, sentRes, droppedRes] = await Promise.all([
+    adminIds.length > 0
+      ? env.DB.prepare(`SELECT COUNT(DISTINCT chat_id) AS chats FROM route_watchers ${onlyAdmin}`).bind(...adminIds).first()
+      : Promise.resolve(null),
+    env.DB.prepare(
+      `SELECT from_city, to_city, COUNT(DISTINCT chat_id) AS n FROM route_watchers
+       WHERE 1 = 1 ${notAdmin} GROUP BY from_city, to_city ORDER BY n DESC, from_city LIMIT 8`
+    ).bind(...adminIds).all(),
+    env.DB.prepare(
+      `SELECT COUNT(*) AS sent, COUNT(DISTINCT chat_id) AS chats,
+              COALESCE(SUM(routes), 0) AS routes, COALESCE(SUM(items), 0) AS items
+       FROM route_digest_sends WHERE ok = 1 AND day >= ? ${notAdmin}`
+    ).bind(from, ...adminIds).first(),
+    env.DB.prepare(
+      `SELECT COUNT(DISTINCT chat_id) AS n FROM route_digest_sends
+       WHERE ok = 0 AND day >= ? ${notAdmin} AND chat_id NOT IN
+         (SELECT chat_id FROM route_digest_sends WHERE ok = 1 AND day >= ?)`
+    ).bind(from, ...adminIds, from).first(),
+  ]);
+  const num = (row: unknown, key: string): number => Number(((row ?? {}) as Record<string, unknown>)[key] ?? 0);
+  return {
+    watchers: num(peopleRes, 'chats'),
+    adminWatchers: num(adminRes, 'chats'),
+    routes: num(peopleRes, 'routes'),
+    newRoutes7: num(peopleRes, 'fresh'),
+    top: ((topRes?.results ?? []) as unknown as Array<Record<string, unknown>>).map((r) => ({
+      from: String(r.from_city ?? ''), to: String(r.to_city ?? ''), watchers: Number(r.n ?? 0),
+    })),
+    digestsSent: num(sentRes, 'sent'),
+    digestChats: num(sentRes, 'chats'),
+    digestRoutes: num(sentRes, 'routes'),
+    digestItems: num(sentRes, 'items'),
+    dropped: num(droppedRes, 'n'),
+  };
 }
 
 /** Новые живые заявки направления за окно суток — тело еженедельного дайджеста. */

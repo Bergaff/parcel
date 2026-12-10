@@ -514,6 +514,16 @@ export function ensureStatTables(env: Env): Promise<void> {
           bot INTEGER NOT NULL DEFAULT 0, own INTEGER NOT NULL DEFAULT 0, ts TEXT NOT NULL,
           PRIMARY KEY (day, listing_id, vid))`),
         env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_stat_item_views_listing ON stat_item_views(listing_id)'),
+        // Действия людей на карточке и приход по дайджесту подписки (0.4.88):
+        // «скопировать ссылку», «поделиться», переход по ссылке еженедельного
+        // дайджеста. Одна строка на человека на заявку на вид действия в сутки
+        // (PRIMARY KEY day+kind+listing+vid) — повторные нажатия не накручивают
+        // число людей, а bot/own отсекают роботов и владельца, как в просмотрах.
+        env.DB.prepare(`CREATE TABLE IF NOT EXISTS stat_actions (
+          day TEXT NOT NULL, kind TEXT NOT NULL, listing_id TEXT NOT NULL DEFAULT '',
+          vid TEXT NOT NULL, bot INTEGER NOT NULL DEFAULT 0, own INTEGER NOT NULL DEFAULT 0,
+          ts TEXT NOT NULL, PRIMARY KEY (day, kind, listing_id, vid))`),
+        env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_stat_actions_kind ON stat_actions(kind, day)'),
         env.DB.prepare('CREATE TABLE IF NOT EXISTS stat_bot_chats (chat_id TEXT PRIMARY KEY, last_seen TEXT NOT NULL)'),
         // «свои» визиты: владелец сайта помечает себя в /mediakit, и его
         // просмотры не попадают в цифры медиакита
@@ -608,6 +618,157 @@ export async function trackItemView(
     (!ua.bot && v.own) ? 1 : 0,
     now.toISOString()
   ).run();
+}
+
+/* ------------------------------------------------------------------ */
+/* Действия людей: «скопировать ссылку», «поделиться», приход по        */
+/* дайджесту подписки (0.4.88)                                         */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Повод — вопрос владельца 19.12.2026: «было бы круто видеть статистику,
+ * сколько /watch прописали и смотрят (админы не в счёт), сколько скопировало
+ * ссылку, поделилось». До этого действия на карточке не считались вовсе: было
+ * видно просмотры, но не то, что человек с заявкой сделал.
+ *
+ * Виды дробятся по исходу, потому что «нажал поделиться» и «отправил в чат» —
+ * разные события: системный диалог телефона можно отменить, а буфер обмена
+ * браузер даёт не всегда. Цифра без исходов врала бы.
+ *
+ * - copy         — «скопировать ссылку»: ссылка ушла в буфер обмена;
+ * - copy_prompt  — то же, но буфер не дали: человек копировал из окна;
+ * - share        — «поделиться»: сработал системный шеринг (navigator.share);
+ * - share_copy   — «поделиться»: шеринга нет или отменён, текст ушёл в буфер;
+ * - share_prompt — «поделиться»: ни шеринга, ни буфера — окно с текстом;
+ * - watch_click  — пришли по ссылке еженедельного дайджеста на карточку;
+ * - watch_board  — пришли по ссылке дайджеста на доску направления;
+ * - watch_start  — нажали «подписаться на направление» на сайте (уход в бота).
+ *
+ * Последние два пишет сервер по метке ?src=watch в ссылках дайджеста
+ * (sendRouteDigests): Telegram не сообщает, прочитано ли сообщение, поэтому
+ * «смотрят» измеряется переходами. С браузера эти виды не принимаются — иначе
+ * «приход по дайджесту» накручивался бы одним запросом.
+ */
+export const ACTION_KINDS = [
+  'copy', 'copy_prompt', 'share', 'share_copy', 'share_prompt',
+  'watch_click', 'watch_board', 'watch_start',
+] as const;
+export type ActionKind = (typeof ACTION_KINDS)[number];
+
+/** Виды, о которых сообщает браузер (маячок /api/item-action). */
+export const CLIENT_ACTION_KINDS = [
+  'copy', 'copy_prompt', 'share', 'share_copy', 'share_prompt', 'watch_start',
+] as const;
+
+export function isClientActionKind(kind: string): kind is (typeof CLIENT_ACTION_KINDS)[number] {
+  return (CLIENT_ACTION_KINDS as readonly string[]).includes(kind);
+}
+
+/** Метка ссылок дайджеста (?src=watch): по ней сервер считает переходы
+ *  подписчиков — watch_click / watch_board. */
+export const WATCH_SRC = 'watch';
+
+/** «Живое» условие для таблицы действий — то же, что LIVE_JOIN для просмотров
+ *  (маячок исполнен, проверка сигналами пройдена); алиас таблицы — a. */
+const ACTION_LIVE_JOIN = `JOIN stat_js j ON j.day = a.day AND j.vid = a.vid
+   AND NOT EXISTS (SELECT 1 FROM stat_js_flags f WHERE f.day = a.day AND f.vid = a.vid AND f.score >= ${AUTO_SCORE})`;
+
+/** Записать действие. Роботов пишем с bot=1, визиты владельца — own=1: в
+ *  цифры людей они не попадают, но след остаётся (как в stat_item_views). */
+export async function trackItemAction(
+  env: Env,
+  v: { listingId?: string | null; kind: string; ip: string; ua: string; own?: boolean }
+): Promise<void> {
+  const kind = String(v.kind ?? '').trim();
+  if (!(ACTION_KINDS as readonly string[]).includes(kind)) return;
+  const listingId = String(v.listingId ?? '').trim().slice(0, 64);
+  await ensureStatTables(env);
+  const now = new Date();
+  const day = now.toISOString().slice(0, 10);
+  const ua = classifyUserAgent(v.ua);
+  const vid = ua.bot ? 'bot' : await visitorId(v.ip, v.ua, day, await ensureSalt(env));
+  await env.DB.prepare(
+    `INSERT OR IGNORE INTO stat_actions (day, listing_id, vid, kind, bot, own, ts)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).bind(day, listingId, vid, kind, ua.bot ? 1 : 0, (!ua.bot && v.own) ? 1 : 0, now.toISOString()).run();
+}
+
+/** Действие за период: сколько раз и сколько людей (люди — без дублей). */
+export interface ActionCount { events: number; people: number }
+
+export interface ActionStats {
+  days: number;
+  /** «Скопировать ссылку»: copy + copy_prompt. */
+  copy: ActionCount;
+  /** Из них ссылка ушла в буфер обмена (copy). */
+  copyOk: ActionCount;
+  /** «Поделиться»: share + share_copy + share_prompt. */
+  share: ActionCount;
+  /** Из них системным шерингом (share). */
+  shareSystem: ActionCount;
+  /** Из них текст объявления ушёл в буфер (share_copy). */
+  shareCopy: ActionCount;
+  /** Пришли по ссылкам дайджеста подписки: watch_click + watch_board. */
+  watchArrivals: ActionCount;
+  /** Из них на карточку конкретной заявки (watch_click). */
+  watchClicks: ActionCount;
+  /** Нажали «подписаться на направление» на сайте (ушли в бота). */
+  watchStart: ActionCount;
+}
+
+/** Собрать действия людей за период. «Люди» — те же, что на всей странице
+ *  (маячок + проверка сигналами, без роботов и визитов владельца), и срез по
+ *  списку стран владельца применяется тем же фрагментом, что к просмотрам:
+ *  методики не разъезжаются. */
+export async function gatherActionStats(env: Env, days: number): Promise<ActionStats> {
+  await ensureStatTables(env);
+  const period = Math.max(1, Math.floor(days));
+  const from = lastDays(period)[0]!;
+  const live = `${ACTION_LIVE_JOIN} ${excludedCountrySql(await excludedCountries(env))}`;
+  const where = `FROM stat_actions a ${live} WHERE a.day >= ? AND a.bot = 0 AND a.own = 0`;
+  const count = async (kinds: readonly string[]): Promise<ActionCount> => {
+    const row = (await env.DB.prepare(
+      `SELECT COUNT(*) AS events, COUNT(DISTINCT a.vid) AS people ${where}
+        AND a.kind IN (${kinds.map(() => '?').join(', ')})`
+    ).bind(from, ...kinds).first()) as { events?: number; people?: number } | null;
+    return { events: Number(row?.events ?? 0), people: Number(row?.people ?? 0) };
+  };
+  const [copy, copyOk, share, shareSystem, shareCopy, watchArrivals, watchClicks, watchStart] = await Promise.all([
+    count(['copy', 'copy_prompt']),
+    count(['copy']),
+    count(['share', 'share_copy', 'share_prompt']),
+    count(['share']),
+    count(['share_copy']),
+    count(['watch_click', 'watch_board']),
+    count(['watch_click']),
+    count(['watch_start']),
+  ]);
+  return { days: period, copy, copyOk, share, shareSystem, shareCopy, watchArrivals, watchClicks, watchStart };
+}
+
+/** Подписки на направления (/watch) и доставка дайджестов. Считает
+ *  src/store.ts — там живут route_watchers и route_digest_sends; тип объявлен
+ *  здесь, чтобы страница аудитории не тянула импорт из хранилища. */
+export interface WatchStats {
+  /** Чатов-подписчиков без админских (ADMIN_IDS) — «админы не в счёт». */
+  watchers: number;
+  /** Админских подписок: в цифре выше их нет, но и потерять их нельзя. */
+  adminWatchers: number;
+  /** Направлений под наблюдением у подписчиков-людей. */
+  routes: number;
+  /** Новых подписок за 7 суток (у людей). */
+  newRoutes7: number;
+  /** Топ направлений по числу подписчиков. */
+  top: Array<{ from: string; to: string; watchers: number }>;
+  /** Дайджестов доставлено за период. */
+  digestsSent: number;
+  /** Подписчиков, которым дайджест дошёл (без дублей). */
+  digestChats: number;
+  /** Направлений и заявок в доставленных дайджестах. */
+  digestRoutes: number;
+  digestItems: number;
+  /** Чатов потеряно за период: заблокировали бота (403), подписки сняты. */
+  dropped: number;
 }
 
 /**
@@ -707,6 +868,9 @@ export async function pruneVisitStats(env: Env): Promise<void> {
     // «Самые просматриваемые» смотрит всё хранение, а медиакит с 0.4.85 —
     // окно 30 суток, ему хватило бы и 90 дней
     env.DB.prepare("DELETE FROM stat_js_flags WHERE day < date('now', '-400 days')"),
+    // действия людей — столько же, сколько просмотры заявок: медиакит смотрит
+    // окна 1/7/30 дней, но ретро-срез методики должен работать и на истории
+    env.DB.prepare("DELETE FROM stat_actions WHERE day < date('now', '-400 days')"),
   ]);
 }
 
@@ -1307,6 +1471,11 @@ export interface AudiencePageOpts {
   /** Диагностика когорт по странам (diagnoseCountryCohorts): чем когорта
    *  отличается от целевой аудитории. Нет данных — секция не печатается. */
   cohorts?: CountryCohort[];
+  /** Действия людей на карточке (gatherActionStats, 0.4.88). Нет — секция не
+   *  печатается: страница должна работать и со снимком старой методики. */
+  actions?: ActionStats;
+  /** Подписки на направления и доставка дайджестов (gatherWatchStats). */
+  watch?: WatchStats;
 }
 
 /** Страница «Статистика аудитории» — как в примере биржи. */
@@ -1402,6 +1571,56 @@ export function renderAudiencePage(opts: AudiencePageOpts): string {
   ${suspects.length > 0
     ? `<p class="plain"><b>Кандидаты на срез</b> (решение за владельцем): ${suspects.map((c) => `${countryFlag(c.country)} ${esc(countryName(c.country))} — ${c.views} ${plural(c.views, 'просмотр', 'просмотра', 'просмотров')} у ${c.visitors}`).join('; ')}. Исключить страну из живых цифр можно в админке: «настройки» → «Исключение стран». Пока список пуст, по стране не срезан никто.</p>`
     : '<p class="plain">Кандидатов на срез нет: остальные когорты похожи на целевую аудиторию. Список исключённых стран пуст — по стране не срезан никто.</p>'}`;
+  })();
+
+  /* -------- действия людей на карточке (0.4.88) -------- */
+  const act = opts.actions ?? null;
+  const people = (n: number) => `${n} ${plural(n, 'человек', 'человека', 'человек')}`;
+  const times = (n: number) => `${n} ${plural(n, 'раз', 'раза', 'раз')}`;
+  const actionsSection = (() => {
+    if (!act) return '';
+    const grid = [
+      [String(act.copy.events), `раз скопировали ссылку · ${people(act.copy.people)}`],
+      [String(act.share.events), `нажали «поделиться» · ${people(act.share.people)}`],
+      [String(act.watchArrivals.people), `пришли по дайджесту подписки · ${times(act.watchArrivals.events)}`],
+    ].map(([n, label]) => `<div class="media-tile"><b>${n}</b><span>${label}</span></div>`).join('');
+    const copyRest = Math.max(0, act.copy.events - act.copyOk.events);
+    const sharePrompt = Math.max(0, act.share.events - act.shareSystem.events - act.shareCopy.events);
+    return `<h2 class="rule-head">Действия людей на карточках</h2>
+  <div class="media-grid">${grid}</div>
+  <p class="plain">Как читать: из ${act.copy.events} ${plural(act.copy.events, 'копирования', 'копирований', 'копирований')} ссылки ${act.copyOk.events} ${plural(act.copyOk.events, 'раз', 'раза', 'раз')} она ушла в буфер обмена${copyRest > 0 ? `, ${copyRest} ${plural(copyRest, 'раз', 'раза', 'раз')} браузер буфер не дал и человек копировал из окна` : ''}. «Поделиться»: ${act.shareSystem.events} ${plural(act.shareSystem.events, 'раз', 'раза', 'раз')} сработал системный шеринг, ${act.shareCopy.events} ${plural(act.shareCopy.events, 'раз', 'раза', 'раз')} текст объявления со ссылкой ушёл в буфер${sharePrompt > 0 ? `, ${sharePrompt} ${plural(sharePrompt, 'раз', 'раза', 'раз')} человек копировал из окна` : ''}. Нажатие кнопки не равно отправке в чат: системный диалог можно отменить, а браузер и Telegram о факте пересылки не сообщают — поэтому считаем нажатия и их исход, а не «сколько раз отправили». Кнопка «поделиться» показывается только на телефоне (на компьютере рядом «скопировать ссылку»), так что её нажатия — почти все мобильные. Считаются только люди: без роботов, визитов владельца и браузерных автоматов, одно действие человека на одну заявку в сутки — один раз.</p>`;
+  })();
+
+  /* -------- подписки на направления и дайджест (0.4.88) -------- */
+  const w = opts.watch ?? null;
+  const watchSection = (() => {
+    if (!w) return '';
+    const head = '<h2 class="rule-head">Подписки на направления (/watch)</h2>';
+    if (w.watchers === 0 && w.adminWatchers === 0) {
+      return `${head}<p class="plain">Подписок пока нет: команда <code>/watch Варшава Минск</code> работает в личном диалоге с ботом, дайджест новых заявок направления уходит по понедельникам. Цифры появятся после первой подписки.</p>`;
+    }
+    const grid = [
+      [String(w.watchers), 'подписчиков (чатов, без админов)'],
+      [String(w.routes), 'направлений под наблюдением'],
+      [String(w.newRoutes7), 'новых подписок за 7 дней'],
+      [String(w.digestsSent), `дайджестов доставлено за ${periodLabel(a.days)}`],
+    ].map(([n, label]) => `<div class="media-tile"><b>${n}</b><span>${label}</span></div>`).join('');
+    const top = w.top.length > 0
+      ? `<table class="stats-table"><thead><tr><th>Направление</th><th>Подписчиков</th></tr></thead>
+  <tbody>${w.top.map((r) => `<tr><td>${esc(r.from)} → ${esc(r.to)}</td><td>${r.watchers}</td></tr>`).join('')}</tbody></table>`
+      : '';
+    const arrived = act
+      ? ` По ссылкам дайджеста пришли ${people(act.watchArrivals.people)} (${times(act.watchArrivals.events)}, из них на карточку заявки — ${act.watchClicks.events}): это и есть «смотрят» — Telegram не отдаёт прочтение сообщения, поэтому измеряем переходы (ссылки дайджеста несут метку ?src=${WATCH_SRC}).`
+      : '';
+    const funnel = act && act.watchStart.events > 0
+      ? ` Кнопку «подписаться на направление» на карточке за период нажали ${times(act.watchStart.events)} (${people(act.watchStart.people)}): это уход в бота, а не подписка — сколько из них дошли и отправили /start, видно по числу подписчиков выше.`
+      : '';
+    return `${head}
+  <div class="media-grid">${grid}</div>
+  ${top}
+  <p class="plain">Дайджест уходит по понедельникам: за период доставлено ${w.digestsSent} ${plural(w.digestsSent, 'сообщение', 'сообщения', 'сообщений')} ${w.digestChats} ${plural(w.digestChats, 'подписчику', 'подписчикам', 'подписчикам')}, в них ${w.digestRoutes} ${plural(w.digestRoutes, 'направление', 'направления', 'направлений')} и ${w.digestItems} ${plural(w.digestItems, 'заявка', 'заявки', 'заявок')}.${arrived}${
+    w.dropped > 0 ? ` Чатов потеряно (человек заблокировал бота): ${w.dropped} — их подписки сняты, рассылка в мёртвые диалоги не копится.` : ''
+  }${funnel}${w.adminWatchers > 0 ? ` Ваших собственных (админских) подписок — ${w.adminWatchers}: в цифрах выше они не участвуют.` : ''}</p>`;
   })();
 
   const devices = sectionTable('Устройства', a.devices.map((d) => ({ a: esc(d.name), b: String(d.views), c: String(d.share).replace('.', ',') })));
@@ -1548,6 +1767,9 @@ export function renderAudiencePage(opts: AudiencePageOpts): string {
   <h2 class="rule-head">Telegram-бот (@parcel_transfer_bot)</h2>
   <p class="plain">Чатов, с которыми бот работал: <b>${a.bot.total}</b> (групп — ${a.bot.groups}, личных диалогов — ${a.bot.privates}) · активных за период: <b>${a.bot.active}</b></p>
 
+  ${watchSection}
+  ${actionsSection}
+
   <h2 class="rule-head">Динамика по дням (таблица)</h2>
   <table class="stats-table stats-table-wide">
     <thead><tr><th>Дата</th><th>Живые посетители</th><th>Просмотры страниц</th><th>Отсечено автоматов</th><th>Роботов отфильтровано</th></tr></thead>
@@ -1569,7 +1791,10 @@ export function renderAudiencePage(opts: AudiencePageOpts): string {
     <li>География — по IP-адресу (Cloudflare). Посетители через VPN учитываются по стране VPN-сервера и отмечаются отдельной строкой.</li>
     <li>Источник трафика определяется по заголовку Referer при входе на сайт; переходы внутри сайта не считаются.</li>
     <li>Сверка с Яндекс.Метрикой: маячок смотрит в ленту ресурсов браузера (через 3 и 12 секунд после открытия страницы) и сообщает, загрузился ли её счётчик с mc.yandex.ru. Доля считается только по измеренным: посетители без показания (страница закрыта раньше проверки, app.js из кэша без прибора, лента ресурсов пуста или переполнена) показаны отдельной строкой «не измерено» и в долю не входят.</li>
-    <li>Даты — по UTC. Сырые данные хранятся 90 дней, затем удаляются.</li>
+    <li>Действия людей на карточках («скопировать ссылку», «поделиться») считает маячок /api/item-action: одно действие человека на одну заявку в сутки — один раз, без роботов, визитов владельца и браузерных автоматов и по тому же списку исключённых стран, что и просмотры. Нажатие «поделиться» — не факт отправки в чат: исход виден по разбивке (системный шеринг, текст в буфер, окно «скопируйте»), а саму пересылку не измеряет ни браузер, ни Telegram.</li>
+    <li>Клик по кнопке «подписаться на направление» на карточке считается как намерение (watch_start), а не как подписка: подписка появляется только когда человек дошёл до бота и отправил направление командой /watch или через /start watch. Обе цифры печатаются рядом, чтобы было видно, где отваливается воронка.</li>
+    <li>«Смотрят ли дайджест» измеряется переходами: ссылки еженедельного дайджеста несут метку ?src=watch, по ней считаются люди, пришедшие на карточку или на доску направления. Доставленные дайджесты и переходы по ним — разные числа, они печатаются отдельно. Подписки администраторов бота (ADMIN_IDS) в цифры не входят: владелец проверяет команду сам.</li>
+    <li>Даты — по UTC. Сырые данные хранятся 90 дней, затем удаляются (просмотры заявок и действия людей — 400 дней).</li>
   </ul>
 
   <form method="post" action="/mediakit/logout" style="margin-top:24px">

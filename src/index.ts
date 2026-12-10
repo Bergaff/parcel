@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import type { Env, ListingInput, ListingType } from './types';
 import { normalizeCity, parseRecurring } from './parser';
 import { renderListingsCsv } from './listing-csv';
-import { STALE_BOARD_DAYS, addReport, archiveExpired, autoPublishStats, clearRejected, countPending, createListing, createListingSafe, deleteListing, deleteListings, deleteMatchRun, deleteSetting, findDuplicate, listForDuplicateSweep, ensureChatLinksTable, findRelated, getChatLinks, getSetting, isAdminOrigin, isHiddenRequestInput, lastAiRunAt, lastSerpCheckAt, listAiRuns, listDailyStats, listCarryStats, carryCategoryBoard, itemViewWindows, listMostViewed, listTopUsernames, listRejected, listSerpHistory, listSerpQueries, isPersonOrigin, listPending, loadStatsSnapshots, pruneDuplicatePending, pruneMatchRuns, pruneRejected, pruneStalePending, archiveFarDepartures, publicListing, relatedListings, getCounts, getListingById, getMatchRun, listAdminBoard, listAllForExport, countFarDepartures, countStaleBoard, listForMatching, listMatchRuns, listListings, listSourceChats, resetForumStats, saveMatchRun, scrubContactUsernames, setListingPin, setSetting, updateListing, updateListingStatus, upsertChatLink } from './store';
+import { STALE_BOARD_DAYS, addReport, archiveExpired, autoPublishStats, clearRejected, countPending, createListing, createListingSafe, deleteListing, deleteListings, deleteMatchRun, deleteSetting, findDuplicate, listForDuplicateSweep, ensureChatLinksTable, findRelated, gatherWatchStats, getChatLinks, getSetting, isAdminOrigin, isHiddenRequestInput, lastAiRunAt, lastSerpCheckAt, listAiRuns, listDailyStats, listCarryStats, carryCategoryBoard, itemViewWindows, listMostViewed, listTopUsernames, listRejected, listSerpHistory, listSerpQueries, isPersonOrigin, listPending, loadStatsSnapshots, pruneDuplicatePending, pruneMatchRuns, pruneRejected, pruneStalePending, archiveFarDepartures, publicListing, relatedListings, getCounts, getListingById, getMatchRun, listAdminBoard, listAllForExport, countFarDepartures, countStaleBoard, listForMatching, listMatchRuns, listListings, listSourceChats, resetForumStats, saveMatchRun, scrubContactUsernames, setListingPin, setSetting, updateListing, updateListingStatus, upsertChatLink } from './store';
 import { holdReasons } from './auto-publish';
 import type { SerpCheck } from './store';
 import { runAiVisibilityCheck, runSerpCheck, siteDomain } from './seo-watch';
@@ -11,10 +11,10 @@ import { carryPaths, resolveCarryPage } from './carry-pages';
 import { checkMediaCredentials, gatherMediaStats, getCookie, isMediaAuthed, mediaCookieValue, renderLoginPage } from './mediakit';
 import {
   clearExcludedCountriesCache, confirmJsVisit, decodeExternalCounts, diagnoseCountryCohorts,
-  encodeExternalCounts, EXCLUDED_COUNTRIES_KEY, externalFor, flagGhostVisits, gatherVisitStats,
-  isTrackablePage, parseExcludedCountries,
+  encodeExternalCounts, EXCLUDED_COUNTRIES_KEY, externalFor, flagGhostVisits, gatherActionStats,
+  gatherVisitStats, isClientActionKind, isTrackablePage, parseExcludedCountries,
   METRIKA_CHECK_KEY, metrikaFlag, OWN_COOKIE, parseExternalCounts, pruneVisitStats, renderAudiencePage,
-  setOwnVisitor, renderDailyCsv, trackPageView, trackItemView,
+  setOwnVisitor, renderDailyCsv, trackPageView, trackItemView, trackItemAction, WATCH_SRC,
 } from './visit-stats';
 import { getIp, rateLimit, sanitizeCity, sanitizeText, escapeHtml, hasContactHint, isRussianCity, mskTodayIso, normalizeContacts, countryInsteadOfCity, countryNotCityMessage } from './util';
 import { groupDuplicates } from './dedupe';
@@ -80,8 +80,13 @@ app.use('*', async (c, next) => {
   await next();
   try {
     if (c.req.method !== 'GET' || c.res.status >= 400 || c.res.status < 200) return;
-    const path = new URL(c.req.url).pathname;
+    const url = new URL(c.req.url);
+    const path = url.pathname;
     if (!isTrackablePage(path)) return;
+    // Приход по еженедельному дайджесту подписки (?src=watch): Telegram не
+    // отдаёт прочтение сообщения, поэтому «сколько смотрят» измеряется
+    // переходами по ссылкам дайджеста.
+    const fromWatch = url.searchParams.get('src') === WATCH_SRC;
     const cf = (c.req.raw as { cf?: { country?: string; asOrganization?: string } }).cf;
     const ip = getIp(c);
     const ua = c.req.header('user-agent') ?? '';
@@ -101,6 +106,16 @@ app.use('*', async (c, next) => {
     if (path.startsWith('/item/')) {
       const listingId = decodeURIComponent(path.slice('/item/'.length));
       c.executionCtx.waitUntil(trackItemView(c.env, { listingId, ip, ua, own }).catch(() => undefined));
+      if (fromWatch) {
+        c.executionCtx.waitUntil(trackItemAction(c.env, {
+          listingId, kind: 'watch_click', ip, ua, own,
+        }).catch(() => undefined));
+      }
+    } else if (fromWatch) {
+      // ссылка дайджеста «все по направлению» ведёт на доску с фильтром
+      c.executionCtx.waitUntil(trackItemAction(c.env, {
+        listingId: '', kind: 'watch_board', ip, ua, own,
+      }).catch(() => undefined));
     }
   } catch { /* статистика не должна ломать сайт */ }
 });
@@ -123,6 +138,28 @@ app.get('/api/visit-confirm', (c) => {
       country: cf?.country ?? null,
       // прибор сверки: загрузился ли счётчик Метрики (?ym=1|0, см. app.js)
       metrika: metrikaFlag(c.req.query('ym')),
+    }).catch(() => undefined)
+  );
+  return c.body(null, 204);
+});
+
+/* Маячок действия на карточке (0.4.88): «скопировать ссылку» и «поделиться».
+   Вопрос владельца 19.12.2026 — «сколько скопировало ссылку, поделилось»: до
+   этого просмотры считались, а что человек с заявкой сделал — нет. GET, как у
+   /api/visit-confirm: POST дёргал бы очередь IndexNow на каждый клик. Виды
+   прихода по дайджесту (watch_*) с браузера не принимаются — их пишет сервер
+   по метке ?src=watch, иначе «смотрят дайджест» накручивалось бы запросом. */
+app.get('/api/item-action', (c) => {
+  c.header('Cache-Control', 'no-store');
+  const kind = (c.req.query('k') ?? '').slice(0, 24);
+  if (!isClientActionKind(kind)) return c.body(null, 204);
+  c.executionCtx.waitUntil(
+    trackItemAction(c.env, {
+      listingId: c.req.query('id'),
+      kind,
+      ip: getIp(c),
+      ua: c.req.header('user-agent') ?? '',
+      own: getCookie(c.req.raw, OWN_COOKIE) === '1',
     }).catch(() => undefined)
   );
   return c.body(null, 204);
@@ -817,8 +854,15 @@ app.get('/mediakit', async (c) => {
     // диагностика когорт (рычаг №4): таблица признаков по странам. Сбой
     // диагностики не должен ронять страницу — секция просто не печатается.
     const cohorts = await diagnoseCountryCohorts(c.env, days).catch(() => []);
+    // действия людей (копирование ссылки, «поделиться», приход по дайджесту)
+    // и подписки на направления — отдельные секции; сбой не роняет страницу
+    const [actions, watch] = await Promise.all([
+      gatherActionStats(c.env, days).catch(() => null),
+      gatherWatchStats(c.env, days).catch(() => null),
+    ]);
     return c.html(renderAudiencePage({
-      audience, board, cohorts, ownExcluded: getCookie(c.req.raw, OWN_COOKIE) === '1',
+      audience, board, cohorts, actions: actions ?? undefined, watch: watch ?? undefined,
+      ownExcluded: getCookie(c.req.raw, OWN_COOKIE) === '1',
       external: externalFor(external, days),
     }));
   } catch (e) {

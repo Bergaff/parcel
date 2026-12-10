@@ -228,6 +228,18 @@ async function copyToClipboard(text) {
   }
 }
 
+/* Маячок действия на карточке (0.4.88): «сколько скопировало ссылку,
+   поделилось» видно в /mediakit → «Действия людей на карточках». Виды — те же,
+   что в CLIENT_ACTION_KINDS (src/visit-stats.ts): паритет держит тест. GET,
+   как у маячка живости; fire-and-forget — статистика не должна мешать
+   человеку скопировать ссылку. */
+function trackAction(kind, listingId) {
+  try {
+    const id = encodeURIComponent(listingId || '');
+    fetch(`/api/item-action?k=${encodeURIComponent(kind)}&id=${id}`, { keepalive: true }).catch(() => {});
+  } catch { /* не важно */ }
+}
+
 /* Текст-объявление для пересылки — тот же шаблон, что в боте
    (shareTextForListing в src/util.ts): паритет держит тест. */
 function shareTextFor(l) {
@@ -244,27 +256,34 @@ function shareTextFor(l) {
 /** Поделиться: text — готовый текст (из data-share-text серверной карточки). */
 async function shareListing(l, text) {
   text = text || shareTextFor(l);
+  metrikaGoal('item_share');
   if (navigator.share) {
     try {
       await navigator.share({ text });
+      trackAction('share', l.id);
       return;
     } catch { /* отменили или не дали — падаем в буфер */ }
   }
   const ok = await copyToClipboard(text);
   if (ok) {
+    trackAction('share_copy', l.id);
     toast('Текст объявления со ссылкой скопирован — вставьте в свой чат.');
     return;
   }
+  trackAction('share_prompt', l.id);
   window.prompt('Скопируйте текст объявления:', text);
 }
 
 async function copyListingLink(l) {
   const url = shareUrlFor(l);
+  metrikaGoal('link_copy');
   const ok = await copyToClipboard(url);
   if (ok) {
+    trackAction('copy', l.id);
     toast('Ссылка скопирована — вставьте в любой чат.');
     return;
   }
+  trackAction('copy_prompt', l.id);
   // последний шанс: показать ссылку в окне, откуда её можно скопировать руками
   window.prompt('Скопируйте ссылку:', url);
 }
@@ -395,6 +414,13 @@ window.addEventListener('hashchange', route);
 document.addEventListener('click', (e) => {
   const hit = e.target.closest ? e.target.closest('[data-report], [data-copy], [data-share], a[href]') : null;
   if (!hit) return;
+
+  // «Подписаться на направление» ведёт в бота (t.me/…?start=watch): переход не
+  // перехватываем, но намерение считаем — в /mediakit видно воронку «нажали на
+  // сайте → подписались у бота» (0.4.88).
+  if (hit.classList && hit.classList.contains('subscribe-link')) {
+    trackAction('watch_start', hit.dataset.item || '');
+  }
 
   if (hit.dataset && hit.dataset.report) { e.preventDefault(); openReport(hit.dataset.report); return; }
   if (hit.dataset && hit.dataset.share) {
@@ -704,6 +730,9 @@ function renderDetail(l, meta) {
       el('a', {
         class: 'btn btn-line btn-lg subscribe-link',
         text: 'подписаться на направление',
+        // для маячка действия watch_start (делегат кликов): та же разметка,
+        // что рисует сервер (src/ssr.ts) — паритет держит тест
+        'data-item': l.id,
         title: 'Бот пришлёт новые заявки этого направления раз в неделю',
         href: `https://t.me/${config.botUsername}?start=watch`,
         target: '_blank',
@@ -3806,7 +3835,12 @@ let metrikaReported = false;
 /* Цели Метрики (v0.4.76): Директ наконец видит конверсии, а не только клики.
    Тип цели в интерфейсе Метрики — «JavaScript-событие», идентификаторы должны
    совпадать с этими: contact_open — клик по телеграму/телефону заявки,
-   form_submit — форма сайта закончилась созданием заявки. Свои клики владельца
+   form_submit — форма сайта закончилась созданием заявки,
+   link_copy — клик по «скопировать ссылку» (0.4.88),
+   item_share — клик по «поделиться» (0.4.88). Последние две поднимаются по
+   нажатию, независимо от исхода (буфер дали или нет): наш маячок
+   /api/item-action пишет исход отдельно, а цель Метрики — независимая сверка
+   числа нажатий. Свои клики владельца
    (кука poputka_own=1 из /mediakit) цель не поднимают: его проверки иначе
    загрязняли бы CPA кампании. Нет счётчика (заблокирован, админка, медиакит) —
    молча пропускаем: цель не важнее самого действия. */

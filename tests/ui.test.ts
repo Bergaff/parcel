@@ -2246,3 +2246,122 @@ describe('Метрика: цели поднимаются кодом, а не в
     await goto('/');
   });
 });
+
+/* ---------- маячок действий на карточке (0.4.88) ---------- */
+
+/**
+ * «Сколько скопировало ссылку, поделилось» — вопрос владельца 19.12.2026.
+ * Проверяем поведение, а не текст app.js: настоящий клик по настоящей кнопке
+ * должен отправить настоящий маячок с настоящим исходом (буфер дали / не дали,
+ * системный шеринг сработал / нет). Виды — те же, что принимает сервер
+ * (CLIENT_ACTION_KINDS в src/visit-stats.ts).
+ */
+describe('маячок действий: копирование ссылки, «поделиться», уход в бота', () => {
+  const cardBtn = (label: string): HTMLElement => {
+    const found = Array.from(win.document.querySelectorAll('#item-detail button, #item-detail a'))
+      .find((n) => (n.textContent || '').trim() === label) as HTMLElement | undefined;
+    if (!found) throw new Error(`в карточке нет «${label}»`);
+    return found;
+  };
+  /** Маячки после отметки: общий журнал calls не чистим (он нужен другим тестам). */
+  const beaconsFrom = (mark: number) => calls.slice(mark).filter((c) => c.includes('/api/item-action'));
+  const ymGoals = () => {
+    const got: unknown[][] = [];
+    (win as unknown as { ym: (...a: unknown[]) => void }).ym = (...a: unknown[]) => { got.push(a); };
+    return got;
+  };
+  const clipboard = (ok: boolean) => {
+    Object.defineProperty(win.navigator, 'clipboard', {
+      configurable: true,
+      value: ok
+        ? { writeText: async () => undefined }
+        : { writeText: async () => { throw new Error('буфер не дали'); } },
+    });
+  };
+  const noClipboard = () => {
+    Object.defineProperty(win.navigator, 'clipboard', { configurable: true, value: undefined });
+    (win.document as Loose).execCommand = () => false;
+    (win as Loose).prompt = () => null;
+  };
+  const noShare = () => { delete (win.navigator as Loose).share; };
+
+  it('«скопировать ссылку»: буфер дался — k=copy с id заявки и цель Метрики', async () => {
+    await goto(`/item/${ID}`, 200);
+    clipboard(true);
+    const goals = ymGoals();
+    const mark = calls.length;
+    cardBtn('скопировать ссылку').click();
+    await settle(60);
+    expect(beaconsFrom(mark)).toEqual([`GET /api/item-action?k=copy&id=${ID}`]);
+    expect(goals, 'цель Метрики — независимая сверка числа копирований').toEqual([[114285172, 'reachGoal', 'link_copy']]);
+  });
+
+  it('буфер не дали — k=copy_prompt: исход виден, а не «скопировали»', async () => {
+    await goto(`/item/${ID}`, 200);
+    noClipboard();
+    const mark = calls.length;
+    cardBtn('скопировать ссылку').click();
+    await settle(60);
+    expect(beaconsFrom(mark)).toEqual([`GET /api/item-action?k=copy_prompt&id=${ID}`]);
+  });
+
+  it('«поделиться»: системный шеринг сработал — k=share', async () => {
+    await goto(`/item/${ID}`, 200);
+    (win.navigator as Loose).share = async () => undefined;
+    const goals = ymGoals();
+    const mark = calls.length;
+    cardBtn('поделиться').click();
+    await settle(60);
+    expect(beaconsFrom(mark)).toEqual([`GET /api/item-action?k=share&id=${ID}`]);
+    expect(goals).toEqual([[114285172, 'reachGoal', 'item_share']]);
+    noShare();
+  });
+
+  it('«поделиться»: шеринг отменили — текст ушёл в буфер, k=share_copy', async () => {
+    await goto(`/item/${ID}`, 200);
+    (win.navigator as Loose).share = async () => { throw new Error('отменили'); };
+    clipboard(true);
+    const mark = calls.length;
+    cardBtn('поделиться').click();
+    await settle(60);
+    expect(beaconsFrom(mark)).toEqual([`GET /api/item-action?k=share_copy&id=${ID}`]);
+    noShare();
+  });
+
+  it('«поделиться»: ни шеринга, ни буфера — окно «скопируйте», k=share_prompt', async () => {
+    await goto(`/item/${ID}`, 200);
+    noShare();
+    noClipboard();
+    const mark = calls.length;
+    cardBtn('поделиться').click();
+    await settle(60);
+    expect(beaconsFrom(mark)).toEqual([`GET /api/item-action?k=share_prompt&id=${ID}`]);
+  });
+
+  it('«подписаться на направление»: уход в бота считаем, сам переход не перехватываем', async () => {
+    await goto(`/item/${ID}`, 200);
+    const link = win.document.querySelector('#item-detail a.subscribe-link') as HTMLAnchorElement | null;
+    expect(link, 'кнопка подписки на карточке').not.toBeNull();
+    expect(link!.getAttribute('href')).toContain('https://t.me/poputka_bot?start=watch');
+    expect(link!.dataset.item, 'id заявки — для воронки «нажали → подписались»').toBe(ID);
+    const mark = calls.length;
+    link!.click();
+    await settle(60);
+    expect(beaconsFrom(mark)).toEqual([`GET /api/item-action?k=watch_start&id=${ID}`]);
+  });
+
+  it('серверная карточка (открыли напрямую) шлёт те же маячки', async () => {
+    // data-copy/data-share серверной разметки обрабатывает тот же делегат
+    const holder = win.document.createElement('div');
+    holder.id = 'item-detail-ssr';
+    holder.innerHTML = '<button class="btn" type="button" data-copy="srv1">скопировать ссылку</button>';
+    win.document.body.appendChild(holder);
+    clipboard(true);
+    const mark = calls.length;
+    (holder.querySelector('button') as HTMLElement).click();
+    await settle(60);
+    expect(beaconsFrom(mark)).toEqual(['GET /api/item-action?k=copy&id=srv1']);
+    holder.remove();
+    await goto('/');
+  });
+});

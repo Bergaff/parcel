@@ -1,11 +1,11 @@
 import type { Env, Listing, ListingInput, ListingType } from './types';
 import { isMultiRoute, looksLikeListing, parseTelegramMessage, parseDate, parseRecurring, normalizeCity, isPassengerOnly, worthAiCheck, findCities } from './parser';
-import { logBotChat } from './visit-stats';
+import { logBotChat, WATCH_SRC } from './visit-stats';
 import { formatMatchDigest, pairListings } from './match';
 import {
   addReport, addWatcher, createListing, createListingSafe, findByIdPrefix, findRelated, getListingById, listForMatching,
   bumpForumStat, countPending, getSetting, listForumStats, listForumStatEvents, listingFlowCounts, listPending, listWatchers, markSeen, removeWatcher, saveMatchRun, searchByCity, setSeenListing, setSetting, getSeenListing, updateSourceOrigin, updateListingStatus,
-  watchRoute, unwatchRoute, listRouteWatchers, listWatchesForChat, listNewListingsForRoute, removeRouteWatcherChat, type RouteWatch,
+  watchRoute, unwatchRoute, listRouteWatchers, listWatchesForChat, listNewListingsForRoute, removeRouteWatcherChat, logRouteDigest, type RouteWatch,
 } from './store';
 import {
   admins, countryInsteadOfCity, countryNotCityMessage, dedupeDescription, escapeHtml, isRussianCity,
@@ -2313,7 +2313,13 @@ async function cmdUnwatch(env: Env, chatId: number, rest: string): Promise<void>
 /** Еженедельный дайджест подписчикам направлений (cron, понедельник):
  *  новые живые заявки за 7 дней по каждой подписке одним сообщением на чат.
  *  Заблокировавший бота чат теряет подписки — рассылка в мёртвые диалоги
- *  только копит ошибки. */
+ *  только копит ошибки.
+ *
+ *  Ссылки дайджеста несут метку ?src=watch: по ней воркер считает переходы
+ *  подписчиков (watch_click / watch_board в stat_actions), и в медиаките видно
+ *  не только «сколько подписок», но и сколько людей по дайджесту смотрят.
+ *  Прочтение сообщения Telegram не отдаёт — поэтому измеряем переходы, а саму
+ *  доставку пишем в route_digest_sends (logRouteDigest). */
 export async function sendRouteDigests(env: Env, days = 7): Promise<{ chats: number; sent: number; dropped: number }> {
   const watches = await listRouteWatchers(env);
   const byChat = new Map<string, RouteWatch[]>();
@@ -2321,17 +2327,33 @@ export async function sendRouteDigests(env: Env, days = 7): Promise<{ chats: num
   const site = (env.SITE_URL ?? '').replace(/\/$/, '');
   let sent = 0;
   let dropped = 0;
+  /** Журнал доставки (route_digest_sends): сбой записи не должен менять
+   *  счётчики рассылки и тем более снимать подписки. */
+  const logDigest = async (chatId: string, routes: number, items: number, ok: boolean) => {
+    try {
+      await logRouteDigest(env, { chatId, routes, items, ok });
+    } catch (e) {
+      console.error('route digest log failed', e);
+    }
+  };
   for (const [chatId, list] of byChat) {
     const blocks: string[] = [];
+    // сколько направлений и заявок ушло в этот дайджест — для route_digest_sends
+    let routeCount = 0;
+    let itemCount = 0;
     for (const w of list) {
       const items = await listNewListingsForRoute(env, w.fromLc, w.toLc, days, 3).catch(() => [] as Listing[]);
       if (items.length === 0) continue;
+      routeCount += 1;
+      itemCount += items.length;
       const lines = items.map((l) => {
-        const link = site ? `${site}/item/${encodeURIComponent(l.id)}` : l.id;
+        const link = site ? `${site}/item/${encodeURIComponent(l.id)}?src=${WATCH_SRC}` : l.id;
         const date = l.departureDate ? `, выезд ${l.departureDate.slice(8, 10)}.${l.departureDate.slice(5, 7)}` : '';
         return `— ${escapeHtml(l.type === 'offer' ? 'везёт' : 'ищу передачу')}${date}: ${link}`;
       });
-      const board = site ? `${site}/?from=${encodeURIComponent(w.fromCity)}&to=${encodeURIComponent(w.toCity)}` : '';
+      const board = site
+        ? `${site}/?from=${encodeURIComponent(w.fromCity)}&to=${encodeURIComponent(w.toCity)}&src=${WATCH_SRC}`
+        : '';
       blocks.push(
         `<b>${escapeHtml(w.fromCity)} → ${escapeHtml(w.toCity)}</b>: ${items.length} ${items.length === 1 ? 'новая заявка' : items.length < 5 ? 'новые заявки' : 'новых заявок'} за неделю\n${lines.join('\n')}`
         + (board ? `\nВсе по направлению: ${board}` : '')
@@ -2343,6 +2365,7 @@ export async function sendRouteDigests(env: Env, days = 7): Promise<{ chats: num
         `📬 <b>Дайджест направлений за неделю</b>\n\n${blocks.join('\n\n')}\n\nПодписки: /watches, отписка: /unwatch Город Город.`);
       if (res.ok) {
         sent += 1;
+        await logDigest(chatId, routeCount, itemCount, true);
         continue;
       }
       // 403 — человек заблокировал бота или удалил диалог: подписки мертвы.
@@ -2350,6 +2373,7 @@ export async function sendRouteDigests(env: Env, days = 7): Promise<{ chats: num
       if (res.code === 403) {
         await removeRouteWatcherChat(env, chatId).catch(() => undefined);
         dropped += 1;
+        await logDigest(chatId, routeCount, itemCount, false);
       }
       console.error(`route digest chat ${chatId} rejected`, res.code);
     } catch (e) {

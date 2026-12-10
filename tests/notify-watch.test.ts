@@ -16,6 +16,8 @@ const db = vi.hoisted(() => ({
   statusUpdates: [] as Array<{ id: string; status: string; reason?: string }>,
   routes: [] as Array<{ chatId: string; fromCity: string; toCity: string; fromLc: string; toLc: string }>,
   routeListings: [] as Array<{ fromLc: string; toLc: string; listing: Listing }>,
+  // журнал доставки дайджестов (route_digest_sends, 0.4.88)
+  digests: [] as Array<{ chatId: string; routes: number; items: number; ok: boolean }>,
 }));
 
 vi.mock('../src/store', () => ({
@@ -58,6 +60,9 @@ vi.mock('../src/store', () => ({
     db.routeListings.filter((r) => r.fromLc === fromLc && r.toLc === toLc).map((r) => r.listing),
   removeRouteWatcherChat: async (_e: unknown, chatId: string) => {
     for (let i = db.routes.length - 1; i >= 0; i -= 1) if (db.routes[i]!.chatId === chatId) db.routes.splice(i, 1);
+  },
+  logRouteDigest: async (_e: unknown, d: { chatId: string; routes: number; items: number; ok: boolean }) => {
+    db.digests.push({ ...d });
   },
   updateListingStatus: async (_e: unknown, id: string, status: string, reason?: string) => {
     db.statusUpdates.push({ id, status, reason });
@@ -141,6 +146,7 @@ beforeEach(() => {
   db.statusUpdates.length = 0;
   db.routes.length = 0;
   db.routeListings.length = 0;
+  db.digests.length = 0;
   sent.length = 0;
   global.fetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
     const u = String(typeof url === 'string' ? url : url instanceof URL ? url.href : url.url);
@@ -394,6 +400,12 @@ describe('sendRouteDigests — еженедельная рассылка', () =>
     expect(first[0]!.text).toContain('Брест → Люблин');
     expect(first[0]!.text).toContain('https://pop-utka.app/item/d1');
     expect(first[0]!.text).toContain('выезд 20.05');
+    // метка ?src=watch: по ней воркер считает переходы подписчиков, и в
+    // медиаките видно «сколько смотрят», а не только «сколько подписались»
+    expect(first[0]!.text).toContain('https://pop-utka.app/item/d1?src=watch');
+    expect(first[0]!.text).toContain('&src=watch');
+    // журнал доставки: 2 направления с новыми заявками, 3 заявки в них
+    expect(db.digests).toEqual([{ chatId: '100', routes: 2, items: 3, ok: true }]);
     expect(first[0]!.text, 'направление без даты — без «выезд»').not.toContain('d2, выезд');
     const second = sent.filter((s) => s.chatId === 200);
     expect(second, 'у второго чата новых заявок нет — не пишем').toHaveLength(0);
@@ -424,6 +436,8 @@ describe('sendRouteDigests — еженедельная рассылка', () =>
     expect(res.sent).toBe(1);
     expect(res.dropped).toBe(1);
     expect(db.routes.map((r) => r.chatId), 'подписки мёртвого чата удалены').toEqual(['100']);
+    // доставка и потеря видны в журнале: ok=false — чат заблокировал бота
+    expect(db.digests.map((d) => [d.chatId, d.ok])).toEqual([['100', true], ['300', false]]);
   });
 
   it('подписок нет — ничего не шлём', async () => {

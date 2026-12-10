@@ -216,7 +216,8 @@ export function renderDetailHtml(l: Listing, opts: DetailOptions): string {
     // готовым текстом. Текст печатаем в атрибут — серверная карточка не
     // перерисовывается клиентом, а объекта заявки в listingCache может не быть.
     opts.botUsername
-      ? `<a class="btn btn-line btn-lg subscribe-link" href="https://t.me/${escapeHtml(opts.botUsername)}?start=watch" target="_blank" rel="noopener">подписаться на направление</a>`
+      // data-item — для маячка действия (watch_start): считаем уход в бота
+      ? `<a class="btn btn-line btn-lg subscribe-link" href="https://t.me/${escapeHtml(opts.botUsername)}?start=watch" data-item="${escapeHtml(l.id)}" target="_blank" rel="noopener">подписаться на направление</a>`
       : null,
     `<button class="btn btn-line btn-lg share-btn" type="button" data-share="${escapeHtml(l.id)}" data-share-text="${escapeHtml(shareTextForListing(l, `${opts.origin}/item/${encodeURIComponent(l.id)}`))}">поделиться</button>`,
     `<button class="btn btn-line btn-lg" type="button" data-copy="${escapeHtml(l.id)}">скопировать ссылку</button>`,
