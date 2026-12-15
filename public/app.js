@@ -2730,12 +2730,17 @@ function flowBox(flow) {
     text: label,
     onclick: () => { statsFlowUnit = value; renderAdminStats(); },
   });
+  // Ряд идёт «старые → новые», поэтому в таблицу берём ХВОСТ (последние 40
+  // строк окна) и переворачиваем: новые сверху. Баг 0.4.89: slice(0, 40) брал
+  // начало окна — при 90 сутках истории владелец видел 14 сен … 25 окт, хотя
+  // на календаре была середина декабря, и таблица выглядела «зависшей».
+  const tableRows = rows.slice(-40).reverse();
   const table = el('table', { class: 'stats-table stats-table-wide' }, [
     el('thead', {}, [el('tr', {}, [
       el('th', { text: unit === 'day' ? 'день' : unit === 'week' ? 'неделя' : 'месяц' }),
       el('th', { text: 'пришло' }), el('th', { text: 'одобрено' }), el('th', { text: 'отклонено' }),
     ])]),
-    el('tbody', {}, rows.slice(0, 40).map((r) => el('tr', {}, [
+    el('tbody', {}, tableRows.map((r) => el('tr', {}, [
       el('th', { scope: 'row', text: flowLabel(r, unit) }),
       el('td', { class: 'mono', text: String(r.arrived ?? 0) }),
       el('td', { class: 'mono', text: String(r.approved ?? 0) }),
@@ -2748,8 +2753,8 @@ function flowBox(flow) {
       class: 'admin-contact',
       text: `Всего за период: пришло ${totals.arrived} (везут ${totals.offers} · передать ${totals.requests}), одобрено ${totals.approved}, отклонено ${totals.rejected}. Считается по дате подачи заявки; историю cron фиксирует снимком по дням.` +
         (unit === 'day'
-          ? ` График — последние ${span} окна, таблица ниже — до 40 строк.`
-          : ' График и таблица — весь период; сутки на них не дробятся.'),
+          ? ` График — последние ${span} окна, таблица ниже — последние ${Math.min(40, rows.length)} ${plural(Math.min(40, rows.length), 'день', 'дня', 'дней')} окна, новые сверху.`
+          : ` График — весь период, таблица — последние ${Math.min(40, rows.length)} ${plural(Math.min(40, rows.length), 'строка', 'строки', 'строк')}, новые сверху; сутки в них не дробятся.`),
     }),
     median != null ? el('p', {
       class: 'admin-contact flow-median-note',

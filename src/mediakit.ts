@@ -46,21 +46,40 @@ export async function gatherMediaStats(env: Env): Promise<MediaStats> {
   const daily30 = (await listDailyStats(env, 30)).slice().reverse();
   const counts = await getCounts(env, { status: 'published' });
   const window30 = `status IN ('published','expired') AND datetime(created_at) >= datetime('now', '-30 days', '+3 hours')`;
+  /* Скорость (15.12.2026: /mediakit открывался 5+ секунд). Точное окно —
+     выражением datetime(created_at): по нему индекс не используется, и
+     планировщик брал idx_listings_status, то есть читал почти всю таблицу
+     заявок (на проде это сотни тысяч строк за год). Поэтому сначала
+     MATERIALIZED-CTE отбирает заведомо более широкий диапазон по голому
+     created_at — он лежит в индексе idx_listings_created и читается
+     диапазоном, — а уже по нему работает прежнее точное условие window30.
+     Запас в трое суток покрывает сдвиг '+3 hours' и границу формата, поэтому
+     набор строк и все числа остаются ровно теми же (сверено на объёмах,
+     близких к проду: города/направления/источники совпали до строки).
+     Без MATERIALIZED SQLite подмешивает CTE в общий план и снова выбирает
+     индекс по статусу. */
+  const recentFrom = new Date(Date.now() - 33 * 86400000).toISOString().slice(0, 10);
+  const recent30 = `WITH recent AS MATERIALIZED (
+       SELECT from_city, to_city, source, status, created_at
+         FROM listings WHERE created_at >= ?)`;
 
   const [topRes, srcRes, cityRes, viewRes] = await Promise.all([
     env.DB.prepare(
-      `SELECT from_city, to_city, COUNT(*) AS n FROM listings
+      `${recent30}
+       SELECT from_city, to_city, COUNT(*) AS n FROM recent
        WHERE ${window30} GROUP BY from_city, to_city ORDER BY n DESC LIMIT 8`
-    ).all(),
+    ).bind(recentFrom).all(),
     env.DB.prepare(
-      `SELECT source, COUNT(*) AS n FROM listings WHERE ${window30} GROUP BY source`
-    ).all(),
+      `${recent30}
+       SELECT source, COUNT(*) AS n FROM recent WHERE ${window30} GROUP BY source`
+    ).bind(recentFrom).all(),
     (await env.DB.prepare(
-      `SELECT COUNT(*) AS n FROM (
-         SELECT from_city AS c FROM listings WHERE ${window30}
-         UNION SELECT to_city FROM listings WHERE ${window30}
+      `${recent30}
+       SELECT COUNT(*) AS n FROM (
+         SELECT from_city AS c FROM recent WHERE ${window30}
+         UNION SELECT to_city FROM recent WHERE ${window30}
        )`
-    ).first()) as { n: number } | null,
+    ).bind(recentFrom).first()) as { n: number } | null,
     // Просмотры карточек людьми за 30 дней: определение «людей» и окно — в
     // countHumanItemViews (src/store.ts), там же история прежних цифр.
     countHumanItemViews(env, 30),

@@ -1791,6 +1791,9 @@ describe('админка', () => {
     expect(flow.textContent).toContain('пришло 7 (везут 4 · передать 3), одобрено 5, отклонено 1');
     expect(flow.querySelectorAll('tbody tr')).toHaveLength(2);
     expect(flow.textContent).toContain('21 сен');
+    // ряд сервер отдаёт «старые → новые», в таблице новые сверху
+    expect(Array.from(flow.querySelectorAll('tbody th')).map((th) => th.textContent))
+      .toEqual(['22 сен', '21 сен']);
     // график: столбики по дням, легенда «везут / нужно передать»
     const chart = flow.querySelector('svg.flow-chart') as SVGElement | null;
     expect(chart, 'SVG-график').not.toBeNull();
@@ -1805,7 +1808,7 @@ describe('админка', () => {
     expect(flow.textContent).toContain('Столбец выше линии — день объёмнее медианы недели, ниже — меньше');
     expect(flow.querySelector('.flow-legend')!.textContent).toContain('медиана недели');
     // что именно нарисовано и что в таблице — подписано, иначе цифры врут
-    expect(flow.textContent).toContain('График — последние 2 суток окна, таблица ниже — до 40 строк.');
+    expect(flow.textContent).toContain('График — последние 2 суток окна, таблица ниже — последние 2 дня окна, новые сверху.');
     // линия не выше максимума столбцов и не ниже нуля — иначе она врёт про уровень
     const y = Number(medianLine!.getAttribute('y1')!);
     expect(y).toBeGreaterThan(0);
@@ -1820,7 +1823,8 @@ describe('админка', () => {
     // у месячного столбца другой масштаб: медианы суток на нём быть не должно
     expect(flow2.querySelector('line.flow-median'), 'медиана только в режиме «по дням»').toBeNull();
     expect(flow2.textContent).toContain('пунктир рисуется только в режиме «по дням»');
-    expect(flow2.textContent).toContain('График и таблица — весь период');
+    expect(flow2.textContent).toContain('График — весь период, таблица — последние 1 строка, новые сверху');
+    expect(Array.from(flow2.querySelectorAll('tbody th')).map((th) => th.textContent)).toEqual(['сентябрь 2026']);
 
     // самые просматриваемые — ссылка на карточку
     const viewed = win.document.querySelector('.stats-viewed') as HTMLElement;
@@ -1889,16 +1893,19 @@ describe('админка', () => {
     // ряду было бы 5, по первым семи — 2; оба значения — «уровень не этой недели»
     expect(flow.querySelector('.flow-median-label')!.textContent).toBe('медиана: 8');
     expect(flow.textContent).toContain('Медиана последних 7 суток — пунктир на графике: 8 заявок в день');
-    expect(flow.textContent).toContain('График — последние 7 суток окна, таблица ниже — до 40 строк.');
+    expect(flow.textContent).toContain('График — последние 7 суток окна, таблица ниже — последние 10 дней окна, новые сверху.');
     // на графике ровно неделя (7 дней × 2 сегмента), а три старых дня не нарисованы
     const chart = flow.querySelector('svg.flow-chart') as SVGElement;
     expect(chart.querySelectorAll('rect')).toHaveLength(14);
     expect(chart.textContent).toContain('13 сен');
     expect(chart.textContent).toContain('19 сен');
     expect(chart.textContent, 'старых дней на графике нет').not.toContain('10 сен');
-    // таблица ниже не тронута: все 10 строк окна, включая ненарисованные дни
-    expect(Array.from(flow.querySelectorAll('tbody th')).map((th) => th.textContent).slice(0, 3))
-      .toEqual(['10 сен', '11 сен', '12 сен']);
+    // таблица ниже — те же 10 строк окна, включая ненарисованные дни, но
+    // новые сверху: ряд приходит «старые → новые», а владелец смотрит «что
+    // сейчас», поэтому показываем хвост окна в обратном порядке
+    expect(Array.from(flow.querySelectorAll('tbody th')).map((th) => th.textContent))
+      .toEqual(['19 сен', '18 сен', '17 сен', '16 сен', '15 сен', '14 сен', '13 сен',
+        '12 сен', '11 сен', '10 сен']);
     // линия внутри поля графика: выше самого низкого столбца, ниже самого высокого
     const y = Number(flow.querySelector('line.flow-median')!.getAttribute('y1')!);
     expect(y).toBeGreaterThan(0);
@@ -1906,6 +1913,46 @@ describe('админка', () => {
     expect(flow.querySelectorAll('tbody tr')).toHaveLength(10);
     // столбцы недели широкие: тонкие палочки на всю ширину карточки не читались
     expect(Number(chart.querySelectorAll('rect')[0]!.getAttribute('width')!)).toBeGreaterThan(28);
+    server.statsDays = null;
+    byId('admin-tab-pending').click();
+    await settle(100);
+  });
+
+  it('вкладка «итоги»: таблица потока — последние дни окна, а не его начало', async () => {
+    // Баг, о котором владелец написал 15.12.2026: карточка «Поток заявок»
+    // показывала 14 сен … 25 окт, хотя на календаре середина декабря. Сервер
+    // отдаёт сутки «старые → новые», а таблица печатала slice(0, 40) — то есть
+    // НАЧАЛО 90-суточного окна: самые старые дни истории. График при этом брал
+    // хвост ряда и оставался свежим, поэтому расхождение выглядело как «висит».
+    const days: Loose[] = [];
+    for (let i = 44; i >= 0; i -= 1) {
+      const day = new Date(Date.UTC(2026, 11, 15) - i * 86400000).toISOString().slice(0, 10);
+      days.push({ day, arrived: 100 + i, approved: 60, rejected: 5, offers: 40, requests: 60 + i });
+    }
+    server.statsDays = days; // 45 суток: 1 ноя … 15 дек 2026
+    byId('admin-tab-stats').click();
+    await settle(120);
+    const flow0 = win.document.querySelector('.stats-flow') as HTMLElement;
+    (Array.from(flow0.querySelectorAll('button')).find((b) => b.textContent === 'по дням') as HTMLElement).click();
+    await settle(100);
+    const flow = win.document.querySelector('.stats-flow') as HTMLElement;
+    const labels = Array.from(flow.querySelectorAll('tbody th')).map((th) => th.textContent);
+    // потолок 40 строк остаётся, но берётся ХВОСТ окна и новые дни сверху
+    expect(labels).toHaveLength(40);
+    expect(labels[0], 'сегодняшний день — первый').toBe('15 дек');
+    expect(labels[1]).toBe('14 дек');
+    expect(labels[39], 'последняя строка — 40-й день с конца').toBe('6 ноя');
+    // самых старых дней окна в таблице нет: их срезал потолок
+    for (const old of ['1 ноя', '2 ноя', '3 ноя', '4 ноя', '5 ноя']) {
+      expect(labels, `старый день ${old} не в таблице`).not.toContain(old);
+    }
+    // подпись говорит правду про то, что именно показано
+    expect(flow.textContent).toContain('График — последние 7 суток окна, таблица ниже — последние 40 дней окна, новые сверху.');
+    // график и медиана — по-прежнему последняя неделя, а не начало окна
+    expect(flow.querySelector('.flow-median-label')!.textContent).toBe('медиана: 103');
+    expect(flow.textContent).toContain('Медиана последних 7 суток — пунктир на графике: 103 заявки в день');
+    expect(flow.querySelector('svg.flow-chart')!.textContent).toContain('15 дек');
+    expect(flow.querySelector('svg.flow-chart')!.textContent, 'старых дней на графике нет').not.toContain('1 ноя');
     server.statsDays = null;
     byId('admin-tab-pending').click();
     await settle(100);

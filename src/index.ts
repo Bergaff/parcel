@@ -840,20 +840,30 @@ app.get('/mediakit', async (c) => {
   const daysRaw = Number(c.req.query('days') ?? 7);
   const days = [1, 7, 30].includes(daysRaw) ? daysRaw : 7;
   try {
-    // сводка доски может не собраться (например, колонки ещё не созданы) —
-    // страница аудитории в этом не нуждается
-    const board = await gatherMediaStats(c.env).then((s) => ({
-      onBoard: s.onBoard.offer + s.onBoard.request,
-      last30Arrived: s.last30.arrived,
-      last30Cities: s.last30.cities,
-      views30: s.views30,
-    })).catch(() => null);
-    const audience = await gatherVisitStats(c.env, days);
-    // вторая цифра аудитории — из Яндекс.Метрики, вносит владелец в админке
-    const external = decodeExternalCounts(await getSetting(c.env, METRIKA_CHECK_KEY).catch(() => null));
-    // диагностика когорт (рычаг №4): таблица признаков по странам. Сбой
-    // диагностики не должен ронять страницу — секция просто не печатается.
-    const cohorts = await diagnoseCountryCohorts(c.env, days).catch(() => []);
+    /* Все четыре части страницы идут ОДНОВРЕМЕННО, а не друг за другом
+       (15.12.2026: владелец жаловался, что /mediakit при переключении периода
+       грузится пять секунд и больше). Каждый агрегат — это свой набор
+       обращений к D1, и последовательное ожидание складывало их времена:
+       сводка доски + аудитория + настройка Метрики + когорты стран. Внутри
+       агрегатов запросы и раньше шли параллельно, теперь параллельны и сами
+       агрегаты: страница ждёт самый долгий из них, а не сумму.
+       Сводка доски может не собраться (например, колонки ещё не созданы) —
+       страница аудитории в этом не нуждается. Диагностика когорт (рычаг №4)
+       при сбое просто не печатается. Отсутствие цифры Метрики — не сбой:
+       владелец вносит её в админке сам. */
+    const [board, audience, externalRaw, cohorts] = await Promise.all([
+      gatherMediaStats(c.env).then((s) => ({
+        onBoard: s.onBoard.offer + s.onBoard.request,
+        last30Arrived: s.last30.arrived,
+        last30Cities: s.last30.cities,
+        views30: s.views30,
+      })).catch(() => null),
+      gatherVisitStats(c.env, days),
+      // вторая цифра аудитории — из Яндекс.Метрики, вносит владелец в админке
+      getSetting(c.env, METRIKA_CHECK_KEY).catch(() => null),
+      diagnoseCountryCohorts(c.env, days).catch(() => []),
+    ]);
+    const external = decodeExternalCounts(externalRaw);
     return c.html(renderAudiencePage({
       audience, board, cohorts, ownExcluded: getCookie(c.req.raw, OWN_COOKIE) === '1',
       external: externalFor(external, days),

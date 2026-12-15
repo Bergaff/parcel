@@ -514,6 +514,13 @@ export function ensureStatTables(env: Env): Promise<void> {
           bot INTEGER NOT NULL DEFAULT 0, own INTEGER NOT NULL DEFAULT 0, ts TEXT NOT NULL,
           PRIMARY KEY (day, listing_id, vid))`),
         env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_stat_item_views_listing ON stat_item_views(listing_id)'),
+        // Соединение «просмотр карточки ↔ посетитель дня» (диагностика когорт
+        // в /mediakit, отчёт «Самые просматриваемые») без этого индекса на
+        // каждый день посетителя перечитывало все просмотры суток: первичный
+        // ключ (day, listing_id, vid) не содержит vid на втором месте.
+        // Замер 15.12.2026 на объёмах, близких к проду: два запроса когорт
+        // стоили 659 и 344 мс, с индексом — 26 и 27 мс.
+        env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_stat_item_views_day_vid ON stat_item_views(day, vid)'),
         // Действия людей на карточке и приход по дайджесту подписки (0.4.88):
         // «скопировать ссылку», «поделиться», переход по ссылке еженедельного
         // дайджеста. Одна строка на человека на заявку на вид действия в сутки

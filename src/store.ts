@@ -798,12 +798,19 @@ async function liveJoin(env: Env): Promise<string> {
 export async function countHumanItemViews(env: Env, days = 30): Promise<number> {
   const window = Math.max(1, Math.floor(days));
   const live = await liveJoin(env);
+  /* Грубая граница по индексируемому столбцу day (15.12.2026: /mediakit
+     открывался 5+ секунд). Точное окно по ts остаётся прежним — методика не
+     меняется, — но без границы по day SQLite читал всю stat_item_views: она
+     хранит 400 суток, а в окне отчёта только последние 30. day пишется тем же
+     мигом, что и ts (UTC), запас в двое суток покрывает расхождение суток и
+     момента внутри них, поэтому в выборку попадают ровно те же строки. */
+  const coarseDay = new Date(Date.now() - (window + 2) * 86400000).toISOString().slice(0, 10);
   const row = await env.DB.prepare(
     `SELECT COUNT(*) AS v FROM stat_item_views v
        ${live}
-      WHERE v.bot = 0 AND v.own = 0
+      WHERE v.bot = 0 AND v.own = 0 AND v.day >= ?
         AND datetime(v.ts) >= datetime('now', '-${window} days')`
-  ).first<Record<string, unknown> | null>().catch(() => null);
+  ).bind(coarseDay).first<Record<string, unknown> | null>().catch(() => null);
   return Number(row?.v ?? 0);
 }
 
