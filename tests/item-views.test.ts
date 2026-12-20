@@ -33,8 +33,10 @@ const HUMAN = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chro
 const BOT = 'Mozilla/5.0 (compatible; YandexBot/3.0; +http://yandex.com/bots)';
 const SHELL = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
 
-/** Заглушка D1+KV: запоминает SQL и параметры. first() отвечает строкой заявки. */
-function recEnv(listingRow: Record<string, unknown> | null = null) {
+/** Заглушка D1+KV: запоминает SQL и параметры. first() отвечает строкой заявки.
+ *  itemChanges — сколько строк добавил INSERT OR IGNORE в stat_item_views:
+ *  1 значит «первый просмотр этого человека за сутки», 0 — «строка уже была». */
+function recEnv(listingRow: Record<string, unknown> | null = null, itemChanges = 1) {
   const calls: Call[] = [];
   const kv = new Map<string, string>();
   const make = (sql: string) => {
@@ -42,7 +44,9 @@ function recEnv(listingRow: Record<string, unknown> | null = null) {
     calls.push(call);
     const stmt = {
       bind(...params: unknown[]) { call.params = params; return stmt; },
-      async run() { return { meta: { changes: 1 } }; },
+      async run() {
+        return { meta: { changes: /INSERT OR IGNORE INTO stat_item_views/.test(sql) ? itemChanges : 1 } };
+      },
       async all() {
         if (/PRAGMA table_info/.test(sql)) return { results: [] };
         return { results: [] };
@@ -161,8 +165,8 @@ describe('listMostViewed — отчёт из stat_item_views', () => {
 });
 
 describe('воркер пишет просмотр заявки на обоих путях', () => {
-  async function callWorker(path: string, ua: string) {
-    const { env, calls } = recEnv({ ...ROW });
+  async function callWorker(path: string, ua: string, itemChanges = 1) {
+    const { env, calls } = recEnv({ ...ROW }, itemChanges);
     const pending: Array<Promise<unknown>> = [];
     const ctx = {
       waitUntil: (p: Promise<unknown>) => { pending.push(p.catch(() => undefined)); },
@@ -201,6 +205,29 @@ describe('воркер пишет просмотр заявки на обоих 
     expect(ins).toHaveLength(1);
     expect(ins[0]!.params[1]).toBe(ROW.id);
     expect(ins[0]!.params[4]).toBe(0); // own
+  });
+
+  /* Сырой listings.views (его видно на доске в режиме «сырые данные») крутится
+     теперь по тому же признаку, что и честный счётчик: строка stat_item_views
+     добавилась — значит это первый просмотр этого человека за сутки (0.4.92). */
+  const bumps = (calls: Call[]) => calls.filter((c) => /UPDATE listings SET views = views \+ 1/.test(c.sql));
+
+  it('клик внутри сайта: первый просмотр за сутки даёт +1 к сырому счётчику', async () => {
+    const { calls } = await callWorker(`/api/listings/${ROW.id}`, HUMAN, 1);
+    expect(bumps(calls)).toHaveLength(1);
+    expect(bumps(calls)[0]!.params[0]).toBe(ROW.id);
+  });
+
+  it('повторный клик того же человека (строка уже есть) счётчик не накручивает', async () => {
+    const { calls } = await callWorker(`/api/listings/${ROW.id}`, HUMAN, 0);
+    expect(itemInserts(calls), 'просмотр при этом записан (INSERT OR IGNORE)').toHaveLength(1);
+    expect(bumps(calls), 'обновление страницы и повторные клики — без накрутки').toHaveLength(0);
+  });
+
+  it('прямой заход (SSR /item/:id) сырой счётчик не крутит — как и раньше', async () => {
+    const { calls } = await callWorker(`/item/${ROW.id}`, HUMAN, 1);
+    expect(itemInserts(calls), 'просмотр засчитан').toHaveLength(1);
+    expect(bumps(calls), 'счётчик — только для клика внутри сайта').toHaveLength(0);
   });
 
   it('404 карточки просмотр не пишет', async () => {
@@ -486,10 +513,10 @@ CREATE TABLE stat_views (id INTEGER PRIMARY KEY AUTOINCREMENT,
   ts TEXT NOT NULL, day TEXT NOT NULL, vid TEXT NOT NULL, kind TEXT NOT NULL,
   bot INTEGER NOT NULL DEFAULT 0, country TEXT, device TEXT, os TEXT,
   dc INTEGER NOT NULL DEFAULT 0, ref_group TEXT, ref_host TEXT);
-CREATE TABLE stat_own (vid TEXT PRIMARY KEY, added_at TEXT NOT NULL);
-CREATE TABLE stat_js (day TEXT NOT NULL, vid TEXT NOT NULL, PRIMARY KEY (day, vid));
+CREATE TABLE stat_own (vid TEXT PRIMARY KEY, added_at TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE stat_js (day TEXT NOT NULL, vid TEXT NOT NULL, PRIMARY KEY (day, vid)) WITHOUT ROWID;
 CREATE TABLE stat_js_flags (day TEXT NOT NULL, vid TEXT NOT NULL, score INTEGER NOT NULL DEFAULT 0,
-  flags TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL, PRIMARY KEY (day, vid));
+  flags TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL, PRIMARY KEY (day, vid)) WITHOUT ROWID;
 CREATE TABLE stat_item_views (day TEXT NOT NULL, listing_id TEXT NOT NULL, vid TEXT NOT NULL,
   bot INTEGER NOT NULL DEFAULT 0, own INTEGER NOT NULL DEFAULT 0, ts TEXT NOT NULL,
   PRIMARY KEY (day, listing_id, vid));

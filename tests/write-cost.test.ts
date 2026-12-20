@@ -29,7 +29,7 @@
  * сравнения путей записи это не мешает — важно, сколько строк ПРАВКА реально
  * изменила и сколько строк осталось ХРАНИТЬСЯ в базе.
  */
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 /* src/og тянет resvg.wasm — vite в тестах wasm не грузит. */
@@ -41,13 +41,38 @@ vi.mock('../src/og', () => ({
 import type { Env } from '../src/types';
 import {
   botDayInt, botDayStr, clearExcludedCountriesCache, confirmJsVisit, ensureStatTables,
-  gatherVisitStats, pruneVisitStats, resetStatTablesReady, trackPageView,
+  gatherVisitStats, pruneVisitStats, resetStatTablesReady, trackItemView, trackPageView,
 } from '../src/visit-stats';
 
 /** Миграция обязана создавать то же, что создаёт воркер (ensureStatTables):
  *  расхождение схемы уже стоило «no such table» на полном прогоне. */
 const MIGRATION_0015 = readFileSync(
   new URL('../migrations/0015_bot_view_counts.sql', import.meta.url), 'utf8');
+
+const MIGRATIONS_DIR = new URL('../migrations/', import.meta.url);
+const MIGRATION_0016 = readFileSync(new URL('0016_without_rowid.sql', MIGRATIONS_DIR), 'utf8');
+const SRC_FILES = ['../src/visit-stats.ts', '../src/store.ts', '../src/indexnow.ts'] as const;
+const SRC_TEXT = SRC_FILES.map((f) => readFileSync(new URL(f, import.meta.url), 'utf8')).join('\n');
+
+/** CREATE TABLE из исходников: имя таблицы → текст DDL. Кавычка строки берётся
+ *  та, что стоит перед CREATE (внутри DDL встречаются одиночные кавычки —
+ *  DEFAULT (datetime('now')), — поэтому ищем парную, а не первую попавшуюся). */
+function codeTables(): Map<string, string> {
+  const out = new Map<string, string>();
+  const re = /CREATE TABLE IF NOT EXISTS (\w+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(SRC_TEXT)) !== null) {
+    const quote = SRC_TEXT.slice(0, m.index).match(/[`']\s*$/)?.[0] ?? '`';
+    const end = SRC_TEXT.indexOf(quote, m.index);
+    out.set(m[1]!, SRC_TEXT.slice(m.index, end > 0 ? end : undefined).trim());
+  }
+  return out;
+}
+
+/** Таблицы, которые миграция 0016 пересобирает в WITHOUT ROWID. */
+function rebuiltTables(): string[] {
+  return [...MIGRATION_0016.matchAll(/ALTER TABLE (\w+)_wr RENAME TO \1;/g)].map((m) => m[1]!);
+}
 
 const HUMAN = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126 Safari/537.36';
 const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1';
@@ -343,5 +368,165 @@ describe('засев списка чатов бота не читает всю �
     const migration = MIGRATION_0015;
     expect(migration).toContain('CREATE TABLE IF NOT EXISTS stat_bot_views');
     expect(migration).toContain('day INTEGER PRIMARY KEY');
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* WITHOUT ROWID: первичный ключ перестаёт быть отдельным индексом      */
+/* ------------------------------------------------------------------ */
+
+/** Таблицы, которые остаются rowid-таблицами СОЗНАТЕЛЬНО. Причина у каждой
+ *  своя и записана в шапке migrations/0016_without_rowid.sql: широкие строки
+ *  (listings, match_pairs), INTEGER PRIMARY KEY, который и есть rowid
+ *  (stat_views, stat_bot_views, forum_stat_events), колонки, доращённые
+ *  воркером через ALTER (stats_months, stats_daily), и stat_item_views —
+ *  её кластеризованный ключ уводит планировщик с idx_stat_item_views_day_vid
+ *  и десятикратно замедляет /mediakit (замер в шапке миграции). */
+const LEFT_AS_ROWID = [
+  'stat_item_views', 'stat_views', 'stat_bot_views', 'forum_stat_events',
+  'stats_months', 'stats_daily', 'match_runs', 'match_pairs',
+];
+
+describe('WITHOUT ROWID: исходники и миграция согласованы', () => {
+  it('каждую таблицу, созданную в коде WITHOUT ROWID, миграция пересобирает', () => {
+    const inCode = [...codeTables()].filter(([, sql]) => /WITHOUT ROWID$/.test(sql)).map(([n]) => n);
+    const inMigration = rebuiltTables();
+    expect(inCode.length, 'в коде такие таблицы есть').toBeGreaterThan(5);
+    for (const t of inCode) {
+      expect(inMigration, `${t}: код создаёт её WITHOUT ROWID — на существующей базе это ничего не меняет, нужна пересборка`).toContain(t);
+    }
+  });
+
+  it('миграция пересобирает только то, что создаёт код, плюс tg_seen из 0001', () => {
+    const inCode = new Set([...codeTables()].filter(([, sql]) => /WITHOUT ROWID$/.test(sql)).map(([n]) => n));
+    for (const t of rebuiltTables()) {
+      // tg_seen создаёт только миграция 0001_init.sql — в коде её DDL нет
+      expect(inCode.has(t) || t === 'tg_seen', `${t}: пересборка без DDL в коде разъедется со свежей базой`).toBe(true);
+    }
+  });
+
+  it('таблицы с широкими строками и с INTEGER PRIMARY KEY не тронуты', () => {
+    const tables = codeTables();
+    for (const t of LEFT_AS_ROWID) {
+      const sql = tables.get(t);
+      if (sql) expect(sql, `${t}: остаётся rowid-таблицей`).not.toMatch(/WITHOUT ROWID/);
+      expect(rebuiltTables(), `${t}: миграция её не пересобирает`).not.toContain(t);
+    }
+  });
+
+  it('stat_item_views оставлена rowid именно из-за плана запроса когорт', () => {
+    // страховка от «давайте всё-таки переведём»: решение принято замером
+    expect(MIGRATION_0016).toMatch(/stat_item_views[\s\S]{0,400}17 → 173 мс/);
+    expect(MIGRATION_0016).not.toContain('ALTER TABLE stat_item_views_wr RENAME TO stat_item_views;');
+    expect(codeTables().get('stat_item_views')).not.toMatch(/WITHOUT ROWID/);
+  });
+});
+
+describe.skipIf(!Sqlite)('миграция 0016 пересобирает таблицы, не теряя строки', () => {
+  /** Прогнать миграции по порядку; вернуть базу. */
+  function migrate(upto: (name: string) => boolean, seed?: (db: SqliteDb) => void) {
+    const db = new Sqlite!(':memory:');
+    const names = (readdirSync(MIGRATIONS_DIR).filter((f) => f.endsWith('.sql'))).sort();
+    for (const f of names) {
+      if (!upto(f)) continue;
+      db.exec(readFileSync(new URL(f, MIGRATIONS_DIR), 'utf8'));
+      if (seed && f === '0015_bot_view_counts.sql') seed(db);
+    }
+    return db;
+  }
+
+  it('все миграции применяются к пустой базе (npm run db:local не падает)', () => {
+    expect(() => migrate(() => true)).not.toThrow();
+  });
+
+  it('строки переживают пересборку, а индекс первичного ключа исчезает', () => {
+    const db = migrate((f) => f !== '0016_without_rowid.sql', (d) => {
+      // stat_actions на проде создаёт воркер (ensureStatTables), а не миграции.
+      // Здесь она СОЗНАТЕЛЬНО в прежнем, rowid-виде (без WITHOUT ROWID): тест
+      // проверяет, что миграция пересобирает уже существующую таблицу и строки
+      // при этом не теряются.
+      d.exec(`CREATE TABLE IF NOT EXISTS stat_actions (
+        day TEXT NOT NULL, kind TEXT NOT NULL, listing_id TEXT NOT NULL DEFAULT '',
+        vid TEXT NOT NULL, bot INTEGER NOT NULL DEFAULT 0, own INTEGER NOT NULL DEFAULT 0,
+        ts TEXT NOT NULL, PRIMARY KEY (day, kind, listing_id, vid))`);
+      d.exec('CREATE INDEX IF NOT EXISTS idx_stat_actions_kind ON stat_actions(kind, day)');
+      d.prepare('INSERT INTO tg_seen (chat_id, message_id, listing_id, seen_at) VALUES (?,?,?,?)')
+        .run('-100123', 77, 'aaa-listing', '2026-12-20T10:00:00.000Z');
+      d.prepare('INSERT INTO stat_js (day, vid) VALUES (?,?)').run('2026-12-20', 'v1');
+      d.prepare('INSERT INTO stat_actions (day, kind, listing_id, vid, bot, own, ts) VALUES (?,?,?,?,0,0,?)')
+        .run('2026-12-20', 'copy', 'aaa-listing', 'v1', '2026-12-20T10:00:00.000Z');
+      d.prepare('INSERT INTO settings (key, value) VALUES (?,?)').run('visit-stat-salt', 'salty');
+    });
+    // до пересборки первичный ключ tg_seen — отдельный индекс
+    const before = db.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'sqlite_autoindex%'"
+    ).all().map((r) => String(r.name));
+    expect(before).toContain('sqlite_autoindex_tg_seen_1');
+    expect(before).toContain('sqlite_autoindex_stat_actions_1');
+
+    db.exec(readFileSync(new URL('0016_without_rowid.sql', MIGRATIONS_DIR), 'utf8'));
+
+    expect(db.prepare('SELECT listing_id, seen_at FROM tg_seen').all()).toEqual([
+      { listing_id: 'aaa-listing', seen_at: '2026-12-20T10:00:00.000Z' },
+    ]);
+    expect(db.prepare('SELECT day, vid FROM stat_js').all()).toEqual([{ day: '2026-12-20', vid: 'v1' }]);
+    expect(db.prepare('SELECT kind, listing_id FROM stat_actions').all()).toEqual([
+      { kind: 'copy', listing_id: 'aaa-listing' },
+    ]);
+    expect(db.prepare('SELECT value FROM settings').all()).toEqual([{ value: 'salty' }]);
+
+    const after = db.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'sqlite_autoindex%'"
+    ).all().map((r) => String(r.name));
+    for (const t of rebuiltTables()) {
+      expect(after.some((n) => n.startsWith(`sqlite_autoindex_${t}_`)),
+        `${t}: индекса первичного ключа больше нет — вторая записанная строка исчезла`).toBe(false);
+      expect(String((db.prepare(`SELECT sql FROM sqlite_master WHERE name = '${t}'`).get() ?? { sql: '' }).sql))
+        .toMatch(/WITHOUT ROWID/);
+    }
+    // вторичный индекс stat_actions пережил пересборку
+    expect(db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'stat_actions'")
+      .all().map((r) => String(r.name))).toContain('idx_stat_actions_kind');
+  });
+
+  it('после пересборки дедупликация и обновление работают как раньше', () => {
+    const db = migrate(() => true);
+    const ins = db.prepare('INSERT OR IGNORE INTO tg_seen (chat_id, message_id, seen_at) VALUES (?,?,?)');
+    expect(Number(ins.run('c', 1, 't').changes), 'первая отметка записана').toBe(1);
+    expect(Number(ins.run('c', 1, 't').changes), 'повтор того же сообщения — нет').toBe(0);
+    expect(Number(db.prepare('UPDATE tg_seen SET listing_id = ? WHERE chat_id = ? AND message_id = ?')
+      .run('l1', 'c', 1).changes)).toBe(1);
+    const up = db.prepare(`INSERT INTO forum_stats (route_key, from_city, to_city, thread, posts, last_at)
+      VALUES (?,?,?,?,?,?) ON CONFLICT(route_key) DO UPDATE SET posts = posts + 1, last_at = excluded.last_at`);
+    up.run('minsk-varshava', 'Минск', 'Варшава', 100, 1, 't1');
+    up.run('minsk-varshava', 'Минск', 'Варшава', 100, 1, 't2');
+    expect(db.prepare('SELECT posts, last_at FROM forum_stats').all()).toEqual([{ posts: 2, last_at: 't2' }]);
+  });
+});
+
+describe.skipIf(!Sqlite)('просмотр карточки сообщает, первый ли он за сутки', () => {
+  it('counted: первый просмотр — да, повтор и другой человек — по-своему', async () => {
+    const { db, env } = await boot();
+    const day = utcDay();
+    const first = await trackItemView(env, { listingId: 'l1', ip: '1.2.3.4', ua: HUMAN });
+    expect(first.counted, 'строка добавилась').toBe(true);
+    const again = await trackItemView(env, { listingId: 'l1', ip: '1.2.3.4', ua: HUMAN });
+    expect(again.counted, 'тот же человек, та же заявка, те же сутки').toBe(false);
+    const other = await trackItemView(env, { listingId: 'l1', ip: '8.8.8.8', ua: IPHONE });
+    expect(other.counted, 'другой человек — новый просмотр').toBe(true);
+    const otherListing = await trackItemView(env, { listingId: 'l2', ip: '1.2.3.4', ua: HUMAN });
+    expect(otherListing.counted, 'другая заявка — новый просмотр').toBe(true);
+    expect(Number((db.prepare('SELECT COUNT(*) AS n FROM stat_item_views').get() ?? { n: 0 }).n),
+      'строк в таблице — три, сутки те же').toBe(3);
+    expect(db.prepare('SELECT COUNT(*) AS n FROM stat_item_views WHERE day = ?').get(day), 'все в этих сутках')
+      .toMatchObject({ n: 3 });
+  });
+
+  it('пустой id и робот: counted сообщает правду', async () => {
+    const { env } = await boot();
+    expect((await trackItemView(env, { listingId: '  ', ip: '1.2.3.4', ua: HUMAN })).counted).toBe(false);
+    // роботы пишутся с vid = 'bot', поэтому их просмотр заявки тоже один на сутки
+    expect((await trackItemView(env, { listingId: 'l9', ip: '9.9.9.9', ua: BOT })).counted).toBe(true);
+    expect((await trackItemView(env, { listingId: 'l9', ip: '9.9.9.8', ua: BOT })).counted).toBe(false);
   });
 });

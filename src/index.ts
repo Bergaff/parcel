@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import type { Env, ListingInput, ListingType } from './types';
 import { normalizeCity, parseRecurring } from './parser';
 import { renderListingsCsv } from './listing-csv';
-import { STALE_BOARD_DAYS, addReport, archiveExpired, autoPublishStats, clearRejected, countPending, createListing, createListingSafe, deleteListing, deleteListings, deleteMatchRun, deleteSetting, findDuplicate, listForDuplicateSweep, ensureChatLinksTable, findRelated, gatherWatchStats, getChatLinks, getSetting, isAdminOrigin, isHiddenRequestInput, lastAiRunAt, lastSerpCheckAt, listAiRuns, listDailyStats, listCarryStats, carryCategoryBoard, itemViewWindows, listMostViewed, listTopUsernames, listRejected, listSerpHistory, listSerpQueries, isPersonOrigin, listPending, loadStatsSnapshots, pruneDuplicatePending, pruneMatchRuns, pruneRejected, pruneStalePending, archiveFarDepartures, publicListing, relatedListings, getCounts, getListingById, getMatchRun, listAdminBoard, listAllForExport, countFarDepartures, countStaleBoard, listForMatching, listMatchRuns, listListings, listSourceChats, resetForumStats, saveMatchRun, scrubContactUsernames, setListingPin, setSetting, updateListing, updateListingStatus, upsertChatLink } from './store';
+import { STALE_BOARD_DAYS, addReport, archiveExpired, autoPublishStats, clearRejected, countPending, createListing, createListingSafe, deleteListing, deleteListings, deleteMatchRun, deleteSetting, findDuplicate, listForDuplicateSweep, ensureChatLinksTable, findRelated, gatherWatchStats, getChatLinks, getSetting, isAdminOrigin, isHiddenRequestInput, lastAiRunAt, lastSerpCheckAt, listAiRuns, listDailyStats, listCarryStats, carryCategoryBoard, itemViewWindows, listMostViewed, listTopUsernames, listRejected, listSerpHistory, listSerpQueries, isPersonOrigin, listPending, loadStatsSnapshots, pruneDuplicatePending, pruneMatchRuns, pruneRejected, pruneStalePending, archiveFarDepartures, publicListing, relatedListings, getCounts, getListingById, bumpListingView, getMatchRun, listAdminBoard, listAllForExport, countFarDepartures, countStaleBoard, listForMatching, listMatchRuns, listListings, listSourceChats, resetForumStats, saveMatchRun, scrubContactUsernames, setListingPin, setSetting, updateListing, updateListingStatus, upsertChatLink } from './store';
 import { holdReasons } from './auto-publish';
 import type { SerpCheck } from './store';
 import { runAiVisibilityCheck, runSerpCheck, siteDomain } from './seo-watch';
@@ -351,7 +351,7 @@ app.get('/api/listings', async (c) => {
 
 app.get('/api/listings/:id', async (c) => {
   const id = c.req.param('id');
-  const listing = await getListingById(c.env, id, { hitView: true });
+  const listing = await getListingById(c.env, id);
   // Архивные ('expired') заявки остаются доступны по ссылке:
   // месяц после даты выезда по ним ещё можно написать автору.
   if (!listing || (listing.status !== 'published' && listing.status !== 'expired')) {
@@ -360,13 +360,16 @@ app.get('/api/listings/:id', async (c) => {
   // Клик внутри сайта — в счётчик этой заявки (честный отчёт считает уникальных
   // людей; прямые/поисковые заходы на /item/:id ловит мидлварь). Дедупликация
   // «человек-заявка-сутки» — в stat_item_views, поэтому SSR и клик в один день
-  // дадут один просмотр. Сырой listings.views (hitView) остаётся как есть.
+  // дадут один просмотр. Сырой listings.views теперь крутится по тому же
+  // признаку: строка добавилась (counted) — значит это первый просмотр этого
+  // человека за сутки, и +1 оправдан; обновление страницы и повторные клики
+  // счётчик не накручивают и лишнюю запись в D1 не тратят (0.4.92).
   c.executionCtx.waitUntil(trackItemView(c.env, {
     listingId: id,
     ip: getIp(c),
     ua: c.req.header('user-agent') ?? '',
     own: getCookie(c.req.raw, OWN_COOKIE) === '1',
-  }).catch(() => undefined));
+  }).then((r) => (r?.counted ? bumpListingView(c.env, id) : undefined)).catch(() => undefined));
   // Вместе с заявкой отдаём то, из чего сервер собрал карточку: пути для хлебных
   // крошек и похожие заявки. Клиент рисует их сам, когда объявление открыли
   // кликом с доски, — карточка не «беднеет» после перехода.

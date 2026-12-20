@@ -205,14 +205,21 @@ export async function relatedListings(env: Env, l: Listing, limit = 5): Promise<
   return items.filter((x) => x.id !== l.id).slice(0, limit);
 }
 
-export async function getListingById(env: Env, id: string, opts: { hitView?: boolean } = {}): Promise<Listing | null> {
-  if (opts.hitView) {
-    await env.DB.prepare('UPDATE listings SET views = views + 1 WHERE id = ?').bind(id).run();
-  }
+export async function getListingById(env: Env, id: string): Promise<Listing | null> {
   const row = (await env.DB.prepare('SELECT * FROM listings WHERE id = ?').bind(id).first()) as
     | Record<string, unknown>
     | null;
   return row ? mapRow(row) : null;
+}
+
+/** +1 к сырому счётчику просмотров заявки (его видно на доске в режиме
+ *  «сырые данные»). Зовётся только когда строка stat_item_views действительно
+ *  добавилась, то есть не чаще раза в сутки на человека на заявку
+ *  (trackItemView → counted): обновление страницы и повторные клики одного
+ *  человека счётчик больше не накручивают, и лишняя запись в D1 не тратится.
+ *  Честное число людей для отчётов — по-прежнему stat_item_views. */
+export async function bumpListingView(env: Env, id: string): Promise<void> {
+  await env.DB.prepare('UPDATE listings SET views = views + 1 WHERE id = ?').bind(id).run();
 }
 
 /** Колонка pinned_until («закреплено до») — тот же сценарий, что у hidden:
@@ -618,7 +625,7 @@ export function ensureRouteWatchers(env: Env): Promise<void> {
              from_city TEXT NOT NULL,
              to_city TEXT NOT NULL,
              created_at TEXT NOT NULL,
-             PRIMARY KEY (chat_id, from_lc, to_lc))`
+             PRIMARY KEY (chat_id, from_lc, to_lc)) WITHOUT ROWID`
         ),
         // Доставка еженедельного дайджеста: одна строка на чат в сутки, ok=0 —
         // Telegram ответил 403 (человек заблокировал бота), подписки сняты.
@@ -629,7 +636,7 @@ export function ensureRouteWatchers(env: Env): Promise<void> {
              day TEXT NOT NULL, chat_id TEXT NOT NULL,
              routes INTEGER NOT NULL DEFAULT 0, items INTEGER NOT NULL DEFAULT 0,
              ok INTEGER NOT NULL DEFAULT 1, ts TEXT NOT NULL,
-             PRIMARY KEY (day, chat_id))`
+             PRIMARY KEY (day, chat_id)) WITHOUT ROWID`
         ),
       ]);
     })();
@@ -1021,7 +1028,7 @@ export async function ensureChatLinksTable(env: Env): Promise<void> {
        chat_id TEXT PRIMARY KEY,
        url TEXT NOT NULL,
        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-     )`
+     ) WITHOUT ROWID`
   ).run();
 }
 
@@ -1035,7 +1042,7 @@ export async function ensureWatchersTable(env: Env): Promise<void> {
        chat_id TEXT NOT NULL,
        created_at TEXT NOT NULL,
        PRIMARY KEY (listing_id, chat_id)
-     )`
+     ) WITHOUT ROWID`
   ).run();
 }
 
@@ -1080,7 +1087,7 @@ export async function ensureForumStatsTable(env: Env): Promise<void> {
        thread INTEGER NOT NULL,
        posts INTEGER NOT NULL DEFAULT 0,
        last_at TEXT NOT NULL
-     )`
+     ) WITHOUT ROWID`
   ).run();
 }
 
@@ -1234,14 +1241,14 @@ export function ensureAutoPubTables(env: Env): Promise<void> {
            held INTEGER NOT NULL DEFAULT 0,
            dup_skipped INTEGER NOT NULL DEFAULT 0,
            rejected_no_contact INTEGER NOT NULL DEFAULT 0
-         )`
+         ) WITHOUT ROWID`
       ).run();
       await env.DB.prepare(
         `CREATE TABLE IF NOT EXISTS auto_pub_reasons (
            day TEXT NOT NULL,
            code TEXT NOT NULL,
            n INTEGER NOT NULL DEFAULT 0,
-           PRIMARY KEY (day, code))`
+           PRIMARY KEY (day, code)) WITHOUT ROWID`
       ).run();
     })();
     autoPubTablesReady.catch(() => { autoPubTablesReady = null; });
@@ -2236,7 +2243,7 @@ let settingsReady: Promise<void> | null = null;
 export async function ensureSettingsTable(env: Env): Promise<void> {
   if (!settingsReady) {
     settingsReady = (async () => {
-      await env.DB.prepare('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)').run();
+      await env.DB.prepare('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID').run();
     })();
     settingsReady.catch(() => { settingsReady = null; });
   }

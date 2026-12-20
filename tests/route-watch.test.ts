@@ -39,7 +39,7 @@ const Sqlite = (typeof (process as { getBuiltinModule?: (id: string) => unknown 
 const SCHEMA = `
 CREATE TABLE route_watchers (chat_id TEXT NOT NULL, from_lc TEXT NOT NULL, to_lc TEXT NOT NULL,
   from_city TEXT NOT NULL, to_city TEXT NOT NULL, created_at TEXT NOT NULL,
-  PRIMARY KEY (chat_id, from_lc, to_lc));
+  PRIMARY KEY (chat_id, from_lc, to_lc)) WITHOUT ROWID;
 CREATE TABLE listings (id TEXT PRIMARY KEY, type TEXT, from_city TEXT, to_city TEXT,
   from_city_lc TEXT, to_city_lc TEXT, stops TEXT, status TEXT, departure_date TEXT,
   recurring TEXT, description TEXT, source TEXT, created_at TEXT, published_at TEXT,

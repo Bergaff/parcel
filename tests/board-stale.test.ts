@@ -53,9 +53,9 @@ CREATE TABLE listings (id TEXT PRIMARY KEY, type TEXT, from_city TEXT, to_city T
   source_message_id INTEGER, source_chat_username TEXT, source_thread_id INTEGER,
   created_at TEXT, published_at TEXT, views INTEGER, by_admin INTEGER, hidden INTEGER,
   pinned_until TEXT);
-CREATE TABLE stat_js (day TEXT NOT NULL, vid TEXT NOT NULL, PRIMARY KEY (day, vid));
+CREATE TABLE stat_js (day TEXT NOT NULL, vid TEXT NOT NULL, PRIMARY KEY (day, vid)) WITHOUT ROWID;
 CREATE TABLE stat_js_flags (day TEXT NOT NULL, vid TEXT NOT NULL, score INTEGER NOT NULL DEFAULT 0,
-  flags TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL, PRIMARY KEY (day, vid));
+  flags TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL, PRIMARY KEY (day, vid)) WITHOUT ROWID;
 CREATE TABLE stat_item_views (day TEXT NOT NULL, listing_id TEXT NOT NULL, vid TEXT NOT NULL,
   bot INTEGER NOT NULL DEFAULT 0, own INTEGER NOT NULL DEFAULT 0, ts TEXT NOT NULL,
   PRIMARY KEY (day, listing_id, vid));`;

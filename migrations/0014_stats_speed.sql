@@ -33,4 +33,14 @@
 -- Методика подсчёта не изменилась: точные условия остались прежними, грубые
 -- границы заведомо шире и только сужают объём чтения. Числа сверены на
 -- продовых объёмах — совпадают до строки.
+-- Таблицу stat_item_views создаёт воркер (ensureStatTables), а не миграции,
+-- поэтому на базе, где миграции применяют с нуля (npm run db:local), её может
+-- не быть, и CREATE INDEX упал бы с «no such table». Создаём её здесь в том же
+-- виде: на существующей таблице CREATE TABLE IF NOT EXISTS ничего не делает.
+CREATE TABLE IF NOT EXISTS stat_item_views (
+  day TEXT NOT NULL, listing_id TEXT NOT NULL, vid TEXT NOT NULL,
+  bot INTEGER NOT NULL DEFAULT 0, own INTEGER NOT NULL DEFAULT 0, ts TEXT NOT NULL,
+  PRIMARY KEY (day, listing_id, vid)
+);
+CREATE INDEX IF NOT EXISTS idx_stat_item_views_listing ON stat_item_views(listing_id);
 CREATE INDEX IF NOT EXISTS idx_stat_item_views_day_vid ON stat_item_views(day, vid);

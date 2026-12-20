@@ -51,7 +51,7 @@ export async function ensureIndexNowTable(env: Env): Promise<void> {
     `CREATE TABLE IF NOT EXISTS indexnow_queue (
        path TEXT PRIMARY KEY,
        queued_at TEXT NOT NULL
-     )`
+     ) WITHOUT ROWID`
   ).run();
 }
 

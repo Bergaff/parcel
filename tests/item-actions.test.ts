@@ -125,29 +125,29 @@ const Sqlite = (typeof (process as { getBuiltinModule?: (id: string) => unknown 
 const SCHEMA = `
 CREATE TABLE stat_actions (day TEXT NOT NULL, kind TEXT NOT NULL, listing_id TEXT NOT NULL DEFAULT '',
   vid TEXT NOT NULL, bot INTEGER NOT NULL DEFAULT 0, own INTEGER NOT NULL DEFAULT 0,
-  ts TEXT NOT NULL, PRIMARY KEY (day, kind, listing_id, vid));
+  ts TEXT NOT NULL, PRIMARY KEY (day, kind, listing_id, vid)) WITHOUT ROWID;
 CREATE TABLE stat_views (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, day TEXT NOT NULL,
   vid TEXT NOT NULL, kind TEXT NOT NULL, bot INTEGER NOT NULL DEFAULT 0, country TEXT,
   device TEXT, os TEXT, dc INTEGER NOT NULL DEFAULT 0, ref_group TEXT, ref_host TEXT);
-CREATE TABLE stat_js (day TEXT NOT NULL, vid TEXT NOT NULL, PRIMARY KEY (day, vid));
+CREATE TABLE stat_js (day TEXT NOT NULL, vid TEXT NOT NULL, PRIMARY KEY (day, vid)) WITHOUT ROWID;
 CREATE TABLE stat_js_flags (day TEXT NOT NULL, vid TEXT NOT NULL, score INTEGER NOT NULL DEFAULT 0,
-  flags TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL, PRIMARY KEY (day, vid));
+  flags TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL, PRIMARY KEY (day, vid)) WITHOUT ROWID;
 CREATE TABLE stat_js_ym (day TEXT NOT NULL, vid TEXT NOT NULL, ok INTEGER NOT NULL,
-  updated_at TEXT NOT NULL, PRIMARY KEY (day, vid));
+  updated_at TEXT NOT NULL, PRIMARY KEY (day, vid)) WITHOUT ROWID;
 CREATE TABLE stat_item_views (day TEXT NOT NULL, listing_id TEXT NOT NULL, vid TEXT NOT NULL,
   bot INTEGER NOT NULL DEFAULT 0, own INTEGER NOT NULL DEFAULT 0, ts TEXT NOT NULL,
   PRIMARY KEY (day, listing_id, vid));
-CREATE TABLE stat_bot_chats (chat_id TEXT PRIMARY KEY, last_seen TEXT NOT NULL);
+CREATE TABLE stat_bot_chats (chat_id TEXT PRIMARY KEY, last_seen TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE stat_bot_views (day INTEGER PRIMARY KEY, views INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL);
-CREATE TABLE stat_own (vid TEXT PRIMARY KEY, added_at TEXT NOT NULL);
-CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE stat_own (vid TEXT PRIMARY KEY, added_at TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE route_watchers (chat_id TEXT NOT NULL, from_lc TEXT NOT NULL, to_lc TEXT NOT NULL,
   from_city TEXT NOT NULL, to_city TEXT NOT NULL, created_at TEXT NOT NULL,
-  PRIMARY KEY (chat_id, from_lc, to_lc));
+  PRIMARY KEY (chat_id, from_lc, to_lc)) WITHOUT ROWID;
 CREATE TABLE route_digest_sends (day TEXT NOT NULL, chat_id TEXT NOT NULL,
   routes INTEGER NOT NULL DEFAULT 0, items INTEGER NOT NULL DEFAULT 0,
-  ok INTEGER NOT NULL DEFAULT 1, ts TEXT NOT NULL, PRIMARY KEY (day, chat_id));
+  ok INTEGER NOT NULL DEFAULT 1, ts TEXT NOT NULL, PRIMARY KEY (day, chat_id)) WITHOUT ROWID;
 CREATE TABLE listings (id TEXT PRIMARY KEY, type TEXT, from_city TEXT, to_city TEXT, stops TEXT,
   status TEXT, departure_date TEXT, recurring TEXT, description TEXT, source TEXT,
   created_at TEXT, published_at TEXT, views INTEGER, by_admin INTEGER, hidden INTEGER)`;

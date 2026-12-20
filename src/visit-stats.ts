@@ -477,7 +477,15 @@ export async function ensureSalt(env: Env): Promise<string> {
 /* Запись                                                              */
 /* ------------------------------------------------------------------ */
 
-/* Сутки роботов храним целым числом (20261215) и делаем его PRIMARY KEY:
+/* Таблицы статистики созданы WITHOUT ROWID (0.4.92): в обычной rowid-таблице
+   первичный ключ хранится ОТДЕЛЬНЫМ индексом, и D1 считает его как ещё одну
+   записанную строку на каждую вставку и каждое обновление. WITHOUT ROWID
+   делает первичный ключ самой таблицей (кластеризованная структура) — второй
+   строки нет. Строки здесь короткие (сутки + vid), то есть как раз тот случай,
+   когда SQLite советует WITHOUT ROWID: быстрее и по чтению, и по месту.
+   Пересборка существующих таблиц — миграция 0016_without_rowid.sql.
+
+   Сутки роботов храним целым числом (20261215) и делаем его PRIMARY KEY:
    такая таблица в SQLite — это rowid-таблица без отдельного индекса, поэтому
    прибавление к счётчику стоит ОДНУ записанную строку, а не две (D1 считает
    строку в таблице и строку в каждом затронутом индексе — отдельно). */
@@ -510,7 +518,7 @@ export function ensureStatTables(env: Env): Promise<void> {
           bot INTEGER NOT NULL DEFAULT 0, country TEXT, device TEXT, os TEXT,
           dc INTEGER NOT NULL DEFAULT 0, ref_group TEXT, ref_host TEXT)`),
         env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_stat_views_day ON stat_views(day)'),
-        env.DB.prepare('CREATE TABLE IF NOT EXISTS stat_js (day TEXT NOT NULL, vid TEXT NOT NULL, PRIMARY KEY (day, vid))'),
+        env.DB.prepare('CREATE TABLE IF NOT EXISTS stat_js (day TEXT NOT NULL, vid TEXT NOT NULL, PRIMARY KEY (day, vid)) WITHOUT ROWID'),
         // Браузеры, подтвердившие маячок, но провалившие проверку сигналами
         // (scoreClientSignals): headless-автоматика на резидентных прокси.
         // Такие посетители дня не попадают в живые цифры медиакита. Храним
@@ -519,16 +527,24 @@ export function ensureStatTables(env: Env): Promise<void> {
         env.DB.prepare(`CREATE TABLE IF NOT EXISTS stat_js_flags (
           day TEXT NOT NULL, vid TEXT NOT NULL,
           score INTEGER NOT NULL DEFAULT 0, flags TEXT NOT NULL DEFAULT '',
-          updated_at TEXT NOT NULL, PRIMARY KEY (day, vid))`),
+          updated_at TEXT NOT NULL, PRIMARY KEY (day, vid)) WITHOUT ROWID`),
         // сверка с Яндекс.Метрикой: загрузился ли её счётчик у этого
         // посетителя дня (наш маячок блокировщики не режут, Метрику — режут)
         env.DB.prepare(`CREATE TABLE IF NOT EXISTS stat_js_ym (
           day TEXT NOT NULL, vid TEXT NOT NULL, ok INTEGER NOT NULL,
-          updated_at TEXT NOT NULL, PRIMARY KEY (day, vid))`),
+          updated_at TEXT NOT NULL, PRIMARY KEY (day, vid)) WITHOUT ROWID`),
         // Просмотры конкретных заявок (отчёт «Самые просматриваемые»). Одна
         // строка на человека в сутки на заявку (PRIMARY KEY day+listing+vid):
         // обновление страницы не накручивает счётчик. bot/own — чтобы считать
         // только живых людей (роботы и владелец сайта в отчёт не попадают).
+        // Эта таблица НАМЕРЕННО осталась rowid-таблицей (без WITHOUT ROWID,
+        // 0.4.92): кластеризованный первичный ключ (day, listing_id, vid)
+        // уводит планировщик с idx_stat_item_views_day_vid на свой префикс
+        // (day=?), и запросы когорт по странам в /mediakit замедляются в десять
+        // раз — замер на 300 тыс. строк: 17 → 173 мс и 16 → 135 мс. Экономия
+        // была бы одна записанная строка на просмотр карточки (~126 в сутки),
+        // цена — медленная страница. За планом следит тест «запросы когорт идут
+        // по индексу» в tests/stats-speed.test.ts.
         env.DB.prepare(`CREATE TABLE IF NOT EXISTS stat_item_views (
           day TEXT NOT NULL, listing_id TEXT NOT NULL, vid TEXT NOT NULL,
           bot INTEGER NOT NULL DEFAULT 0, own INTEGER NOT NULL DEFAULT 0, ts TEXT NOT NULL,
@@ -549,13 +565,13 @@ export function ensureStatTables(env: Env): Promise<void> {
         env.DB.prepare(`CREATE TABLE IF NOT EXISTS stat_actions (
           day TEXT NOT NULL, kind TEXT NOT NULL, listing_id TEXT NOT NULL DEFAULT '',
           vid TEXT NOT NULL, bot INTEGER NOT NULL DEFAULT 0, own INTEGER NOT NULL DEFAULT 0,
-          ts TEXT NOT NULL, PRIMARY KEY (day, kind, listing_id, vid))`),
+          ts TEXT NOT NULL, PRIMARY KEY (day, kind, listing_id, vid)) WITHOUT ROWID`),
         env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_stat_actions_kind ON stat_actions(kind, day)'),
-        env.DB.prepare('CREATE TABLE IF NOT EXISTS stat_bot_chats (chat_id TEXT PRIMARY KEY, last_seen TEXT NOT NULL)'),
+        env.DB.prepare('CREATE TABLE IF NOT EXISTS stat_bot_chats (chat_id TEXT PRIMARY KEY, last_seen TEXT NOT NULL) WITHOUT ROWID'),
         // «свои» визиты: владелец сайта помечает себя в /mediakit, и его
         // просмотры не попадают в цифры медиакита
-        env.DB.prepare('CREATE TABLE IF NOT EXISTS stat_own (vid TEXT PRIMARY KEY, added_at TEXT NOT NULL)'),
-        env.DB.prepare('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)'),
+        env.DB.prepare('CREATE TABLE IF NOT EXISTS stat_own (vid TEXT PRIMARY KEY, added_at TEXT NOT NULL) WITHOUT ROWID'),
+        env.DB.prepare('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID'),
         // Просмотры роботов — счётчиком суток, а не строкой на каждый просмотр
         // (0.4.91). Роботы дают ~88% сырых просмотров, и каждая строка стоила
         // двух записанных строк D1 (таблица + индекс по day), а через 90 дней
@@ -650,19 +666,24 @@ export async function trackPageView(env: Env, v: PageViewInput): Promise<void> {
  * людей (bot=0 AND own=0). Вызывается и на прямом/поисковом заходе (SSR
  * /item/:id) и на клике внутри сайта (API), поэтому учитываются все реальные
  * просмотры, а не только переходы по доске.
+ *
+ * Возвращает counted — добавилась ли строка, то есть первый ли это просмотр
+ * этим человеком этой заявки за сутки. Повторное открытие и обновление
+ * страницы дают counted: false: по этому признаку API-роут крутит сырой
+ * listings.views, и накрутка больше не зависит от числа нажатий (0.4.92).
  */
 export async function trackItemView(
   env: Env,
   v: { listingId: string; ip: string; ua: string; own?: boolean }
-): Promise<void> {
+): Promise<{ counted: boolean }> {
   const listingId = (v.listingId ?? '').trim();
-  if (!listingId) return;
+  if (!listingId) return { counted: false };
   await ensureStatTables(env);
   const now = new Date();
   const day = now.toISOString().slice(0, 10);
   const ua = classifyUserAgent(v.ua);
   const vid = ua.bot ? 'bot' : await visitorId(v.ip, v.ua, day, await ensureSalt(env));
-  await env.DB.prepare(
+  const res = await env.DB.prepare(
     `INSERT OR IGNORE INTO stat_item_views (day, listing_id, vid, bot, own, ts)
      VALUES (?, ?, ?, ?, ?, ?)`
   ).bind(
@@ -671,6 +692,7 @@ export async function trackItemView(
     (!ua.bot && v.own) ? 1 : 0,
     now.toISOString()
   ).run();
+  return { counted: Number(res.meta.changes ?? 0) > 0 };
 }
 
 /* ------------------------------------------------------------------ */
