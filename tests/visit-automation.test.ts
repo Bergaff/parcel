@@ -254,6 +254,8 @@ CREATE TABLE stat_item_views (day TEXT NOT NULL, listing_id TEXT NOT NULL, vid T
   bot INTEGER NOT NULL DEFAULT 0, own INTEGER NOT NULL DEFAULT 0, ts TEXT NOT NULL,
   PRIMARY KEY (day, listing_id, vid));
 CREATE TABLE stat_bot_chats (chat_id TEXT PRIMARY KEY, last_seen TEXT NOT NULL);
+CREATE TABLE stat_bot_views (day INTEGER PRIMARY KEY, views INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL);
 CREATE TABLE stat_own (vid TEXT PRIMARY KEY, added_at TEXT NOT NULL);
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE listings (id TEXT PRIMARY KEY, type TEXT, from_city TEXT, to_city TEXT, stops TEXT,

@@ -477,7 +477,27 @@ export async function ensureSalt(env: Env): Promise<string> {
 /* Запись                                                              */
 /* ------------------------------------------------------------------ */
 
+/* Сутки роботов храним целым числом (20261215) и делаем его PRIMARY KEY:
+   такая таблица в SQLite — это rowid-таблица без отдельного индекса, поэтому
+   прибавление к счётчику стоит ОДНУ записанную строку, а не две (D1 считает
+   строку в таблице и строку в каждом затронутом индексе — отдельно). */
+export function botDayInt(day: string): number {
+  return Number(day.replace(/-/g, ''));
+}
+
+/** 20261215 → '2026-12-15' (обратно к формату stat_views.day). */
+export function botDayStr(n: number): string {
+  const t = String(Math.trunc(n));
+  return t.length === 8 ? `${t.slice(0, 4)}-${t.slice(4, 6)}-${t.slice(6, 8)}` : '';
+}
+
 let statTablesReady: Promise<void> | null = null;
+
+/** Сбросить готовность схемы: нужно тестам, которые создают таблицы в другой
+ *  базе тем же воркером (в проде схема создаётся один раз на изолятор). */
+export function resetStatTablesReady(): void {
+  statTablesReady = null;
+}
 
 /** Таблицы статистики создаёт сам воркер (как и остальные ensure-*). */
 export function ensureStatTables(env: Env): Promise<void> {
@@ -536,14 +556,31 @@ export function ensureStatTables(env: Env): Promise<void> {
         // просмотры не попадают в цифры медиакита
         env.DB.prepare('CREATE TABLE IF NOT EXISTS stat_own (vid TEXT PRIMARY KEY, added_at TEXT NOT NULL)'),
         env.DB.prepare('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)'),
-        // боты работали с чатами и до появления статистики — не начинаем
-        // счётчик с нуля, засеиваем из истории объявлений (idempotent)
-        env.DB.prepare(
+        // Просмотры роботов — счётчиком суток, а не строкой на каждый просмотр
+        // (0.4.91). Роботы дают ~88% сырых просмотров, и каждая строка стоила
+        // двух записанных строк D1 (таблица + индекс по day), а через 90 дней
+        // ещё двух на удаление: при 3600 просмотров роботов в сутки это
+        // ~14 тысяч записанных строк в день на цифру, которая нужна как ОДНО
+        // число за сутки («отфильтровано роботов»). Счётчик даёт то же число
+        // одной строкой на сутки и без удаления вовсе.
+        env.DB.prepare(`CREATE TABLE IF NOT EXISTS stat_bot_views (
+          day INTEGER PRIMARY KEY, views INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)`),
+      ]);
+      // Боты работали с чатами и до появления статистики — не начинаем счётчик
+      // с нуля, засеиваем из истории объявлений. Но НЕ на каждом старте
+      // изолятора: SELECT DISTINCT по listings читает всю таблицу заявок
+      // (сотни тысяч строк) и именно он давал десятки миллионов прочитанных
+      // строк в метриках D1. Засеваем только пустую таблицу — дальше её
+      // наполняет logBotChat.
+      const seeded = await env.DB.prepare('SELECT COUNT(*) AS n FROM stat_bot_chats').first() as
+        | { n?: number | bigint } | null;
+      if (Number(seeded?.n ?? 0) === 0) {
+        await env.DB.prepare(
           `INSERT OR IGNORE INTO stat_bot_chats (chat_id, last_seen)
            SELECT DISTINCT source_chat_id, datetime('now') FROM listings
            WHERE source_chat_id IS NOT NULL`
-        ),
-      ]);
+        ).run();
+      }
     })();
     statTablesReady.catch(() => { statTablesReady = null; });
   }
@@ -568,20 +605,29 @@ export interface PageViewInput {
   own?: boolean;
 }
 
-/** Записать просмотр страницы (роботов тоже пишем — их считаем «отфильтрованными»). */
+/** Записать просмотр страницы. Роботов тоже считаем — но счётчиком суток, а не
+ *  строкой на каждый просмотр: число «отфильтровано роботов» от этого не
+ *  меняется, а записанных строк в D1 в разы меньше (см. stat_bot_views). */
 export async function trackPageView(env: Env, v: PageViewInput): Promise<void> {
   await ensureStatTables(env);
   const now = new Date();
   const day = now.toISOString().slice(0, 10);
   const ua = classifyUserAgent(v.ua);
+  if (ua.bot) {
+    await env.DB.prepare(
+      `INSERT INTO stat_bot_views (day, views, updated_at) VALUES (?, 1, ?)
+       ON CONFLICT(day) DO UPDATE SET views = views + 1, updated_at = excluded.updated_at`
+    ).bind(botDayInt(day), now.toISOString()).run();
+    return;
+  }
   const siteHost = (() => {
     try { return env.SITE_URL ? new URL(env.SITE_URL).hostname.replace(/^www\./, '') : ''; } catch { return ''; }
   })();
-  const ref = ua.bot ? { group: null, host: null } : classifyRef(v.referer, siteHost);
-  const vid = ua.bot ? 'bot' : await visitorId(v.ip, v.ua, day, await ensureSalt(env));
+  const ref = classifyRef(v.referer, siteHost);
+  const vid = await visitorId(v.ip, v.ua, day, await ensureSalt(env));
   // браузер владельца помечен кукой — vid дня уходит в «свои», и все агрегаты
   // медиакита считаются без этих просмотров
-  if (!ua.bot && v.own) {
+  if (v.own) {
     await env.DB.prepare('INSERT OR IGNORE INTO stat_own (vid, added_at) VALUES (?, ?)')
       .bind(vid, now.toISOString()).run();
   }
@@ -589,8 +635,8 @@ export async function trackPageView(env: Env, v: PageViewInput): Promise<void> {
     `INSERT INTO stat_views (ts, day, vid, kind, bot, country, device, os, dc, ref_group, ref_host)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).bind(
-    now.toISOString(), day, vid, pageKind(v.path), ua.bot ? 1 : 0,
-    ua.bot ? null : v.country, ua.bot ? null : ua.device, ua.bot ? null : ua.os,
+    now.toISOString(), day, vid, pageKind(v.path), 0,
+    v.country, ua.device, ua.os,
     isDatacenterOrg(v.asOrg) ? 1 : 0,
     ref.group ?? null, ref.host ?? null
   ).run();
@@ -831,22 +877,28 @@ export async function confirmJsVisit(
   if (v.metrika !== null && v.metrika !== undefined) {
     // «загрузилась» перевешивает «не загрузилась»: счётчик мог быть вырезан
     // на одной странице (кэш расширения) и догрузиться на другой
+    // WHERE в DO UPDATE — не косметика: без него каждый повторный маячок того
+    // же посетителя дня переписывал строку (прибор шлёт показание дважды на
+    // каждый просмотр страницы), а D1 считает каждую перезаписанную строку.
+    // Показание растёт только 0 → 1, всё остальное — перезапись того же.
     await env.DB.prepare(
       `INSERT INTO stat_js_ym (day, vid, ok, updated_at) VALUES (?, ?, ?, ?)
        ON CONFLICT(day, vid) DO UPDATE SET
-         ok = MAX(ok, excluded.ok), updated_at = excluded.updated_at`
+         ok = excluded.ok, updated_at = excluded.updated_at
+       WHERE ok < excluded.ok`
     ).bind(day, vid, v.metrika ? 1 : 0, new Date().toISOString()).run();
   }
   const sig = scoreClientSignals(v.signals ?? '', v.ua, v.country ?? null);
   if (sig.score >= AUTO_SCORE) {
-    // повторные маячки того же посетителя дня: берём максимум оценки
-    // (поведение за день могло «улучшиться» в худшую сторону), флаг не снимаем
+    // Повторные маячки того же посетителя дня: оценка берётся максимальная
+    // (поведение за день могло «ухудшиться»), флаг не снимаем. Но строку
+    // пишем только когда оценка действительно выросла: раньше каждый маячок
+    // перезаписывал её тем же значением, а D1 считает перезапись как запись.
     await env.DB.prepare(
       `INSERT INTO stat_js_flags (day, vid, score, flags, updated_at) VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(day, vid) DO UPDATE SET
-         flags = CASE WHEN excluded.score > score THEN excluded.flags ELSE flags END,
-         score = MAX(score, excluded.score),
-         updated_at = excluded.updated_at`
+         flags = excluded.flags, score = excluded.score, updated_at = excluded.updated_at
+       WHERE score < excluded.score`
     ).bind(day, vid, sig.score, sig.flags.join(','), new Date().toISOString()).run();
   }
 }
@@ -879,6 +931,11 @@ export async function pruneVisitStats(env: Env): Promise<void> {
     // действия людей — столько же, сколько просмотры заявок: медиакит смотрит
     // окна 1/7/30 дней, но ретро-срез методики должен работать и на истории
     env.DB.prepare("DELETE FROM stat_actions WHERE day < date('now', '-400 days')"),
+    // счётчик роботов — одна строка на сутки, поэтому хранится дольше сырых
+    // просмотров (800 дней): удалить строку стоит столько же, сколько записать
+    env.DB.prepare(
+      "DELETE FROM stat_bot_views WHERE day < CAST(strftime('%Y%m%d', 'now', '-800 days') AS INTEGER)"
+    ),
   ]);
 }
 
@@ -1078,7 +1135,7 @@ export async function gatherVisitStats(env: Env, days: number): Promise<Audience
   // порядок важен: ownRes — счётчик «своих» просмотров, botRes — чат-боты,
   // autoRes — сколько срезано браузерных автоматов (по дням)
   const [liveByDay, rawByDay, geo, dcRes, devRes, osRes, srcRes, refRes, pageRes, ownRes, botRes, autoRes,
-    ymRes, ymGeoRes, ymDevRes, ymSrcRes, countryRes, ghostRes] = await Promise.all([
+    ymRes, ymGeoRes, ymDevRes, ymSrcRes, countryRes, ghostRes, botRollup] = await Promise.all([
     env.DB.prepare(
       `SELECT v.day, COUNT(DISTINCT v.vid) AS uniques, COUNT(*) AS views
        FROM stat_views v ${LIVE} WHERE v.day >= ? AND v.bot = 0 ${NOT_OWN} GROUP BY v.day`
@@ -1183,6 +1240,10 @@ export async function gatherVisitStats(env: Env, days: number): Promise<Audience
          AND f.score >= ${AUTO_SCORE} AND instr(f.flags, '${GHOST_FLAG}') > 0
        WHERE v.day >= ? AND v.bot = 0 ${NOT_OWN}`
     ).bind(from).first(),
+    // просмотры роботов с 0.4.91 живут счётчиком суток; строки stat_views с
+    // bot=1, записанные до этого, ещё лежат в таблице (хранение 90 дней),
+    // поэтому оба источника складываются — число не прыгает на переходе
+    env.DB.prepare('SELECT day, views FROM stat_bot_views WHERE day >= ?').bind(botDayInt(from)).all(),
   ]);
 
   // динамика по дням — живая аудитория; роботы идут отдельным столбцом
@@ -1193,6 +1254,16 @@ export async function gatherVisitStats(env: Env, days: number): Promise<Audience
   const rawMap = new Map<string, { total: number; bots: number }>();
   for (const r of (rawByDay.results ?? []) as unknown as Array<{ day: string; total: number; bots: number }>) {
     rawMap.set(String(r.day), { total: Number(r.total ?? 0), bots: Number(r.bots ?? 0) });
+  }
+  // счётчик роботов: те же сутки, те же два числа (сырые просмотры и роботы)
+  for (const r of (botRollup.results ?? []) as unknown as Array<{ day: number; views: number }>) {
+    const day = botDayStr(Number(r.day));
+    if (!day) continue;
+    const views = Number(r.views ?? 0);
+    const acc = rawMap.get(day) ?? { total: 0, bots: 0 };
+    acc.total += views;
+    acc.bots += views;
+    rawMap.set(day, acc);
   }
   // vid солится датой, поэтому суточные уникалы суммируются без пересечений
   const autoMap = new Map<string, { views: number; visitors: number }>();

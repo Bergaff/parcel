@@ -105,12 +105,18 @@ describe('confirmJsVisit — показание прибора', () => {
     }
   });
 
-  it('«загрузилась» перевешивает «не загрузилась» (MAX при конфликте дня)', async () => {
+  it('«загрузилась» перевешивает «не загрузилась»: ok растёт и не перезаписывается зря', async () => {
     const { env, calls } = stubEnv();
     await confirmJsVisit(env, { ip: '1.2.3.4', ua: WIN_UA, metrika: false });
     const row = calls.find((c) => /INSERT INTO stat_js_ym/.test(c.sql));
     expect(row!.sql).toContain('ON CONFLICT(day, vid) DO UPDATE SET');
-    expect(row!.sql).toContain('MAX(ok, excluded.ok)');
+    // 0.4.91: прежний MAX(ok, excluded.ok) перезаписывал строку на каждом
+    // маячке (прибор шлёт показание дважды на каждый просмотр страницы), а D1
+    // считает каждую перезаписанную строку. Теперь строка пишется только
+    // тогда, когда показание действительно выросло (0 → 1); «загрузилась»
+    // по-прежнему перевешивает «не загрузилась».
+    expect(row!.sql).toContain('ok = excluded.ok');
+    expect(row!.sql).toContain('WHERE ok < excluded.ok');
   });
 
   it('нет показания — строки нет: «не измерено» не превращается в «заблокировано»', async () => {
