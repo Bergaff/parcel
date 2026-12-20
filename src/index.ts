@@ -27,7 +27,7 @@ import { adsTxt } from './ads';
 import { SITE_VERSION } from './version';
 import {
   buildCitiesIndexPage, buildCityPage, buildItemsSitemap, buildPagesSitemap,
-  buildRoutePage, buildRoutesIndexPage, buildRoutesSitemap, buildSitemapXml,
+  buildCountryPage, buildRoutePage, buildRoutesIndexPage, buildRoutesSitemap, buildSitemapXml,
   cityAliasSlug, cityOgSpec, cityPathFor, resolveCity, resolveRoute, resolveRouteAlias,
   routeOgSpec, routePathFor,
 } from './seo-routes';
@@ -591,6 +591,13 @@ app.get('/r/:slug', async (c) => {
     if (canonical) return c.redirect(`/r/${canonical}`, 301);
     return c.notFound();
   }
+  c.header('Cache-Control', 'public, max-age=0, s-maxage=600');
+  return c.html(html);
+});
+
+app.get('/country/:slug', async (c) => {
+  const html = await buildCountryPage(c.env, c.req.param('slug'), siteOrigin(c.env, c.req.url));
+  if (!html) return c.notFound();
   c.header('Cache-Control', 'public, max-age=0, s-maxage=600');
   return c.html(html);
 });

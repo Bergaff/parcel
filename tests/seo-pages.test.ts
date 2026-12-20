@@ -38,7 +38,7 @@ vi.mock('../src/store', () => ({
 }));
 
 import {
-  buildCitiesIndexPage, buildCityPage, buildItemsSitemap, buildPagesSitemap, buildRoutePage,
+  buildCountryPage, buildCitiesIndexPage, buildCityPage, buildItemsSitemap, buildPagesSitemap, buildRoutePage,
   buildRoutesIndexPage, buildRoutesSitemap, buildSitemapXml, cityPathFor, clearRouteIndexCache,
   footRoutes, knownCities, resolveCity, resolveRoute, resolveRouteAlias, routeDescription,
   routeAltSlugs, routePathFor, routeTitle, SEO_ROUTES, tripBlock, tripFaq,
@@ -679,6 +679,7 @@ describe('точечные заметки маршрутов и городов',
   });
 
   it('Варшава — Брест (витрина): коридор диаспоры и FAQ про границу', async () => {
+    db.pairs.push({ fromCity: 'Варшава', toCity: 'Брест', total: 3, active: 3, lastmod: '2026-09-16' });
     const html = await buildRoutePage(env, 'varshava-brest', ORIGIN);
     expect(html).not.toBeNull();
     expect(html).toContain('Варшава — Брест: главный коридор между Беларусью и Польшей');
@@ -718,4 +719,21 @@ describe('точечные заметки маршрутов и городов',
     expect(html).not.toContain('рейсы через границу каждый день');
     expect(html).toContain('живые заявки Варшава → Минск');
   });
+});
+
+it('страны объединяют только активные маршруты в одном направлении', async () => {
+  db.pairs.push({ fromCity: 'Брест', toCity: 'Варшава', total: 6, active: 5, lastmod: '2026-09-16' });
+  const html = await buildCountryPage(env, 'belarus-poland', ORIGIN);
+  expect(html).toContain('Активных объявлений — 6');
+  expect(html).toContain('href="/r/grodno-varshava"');
+  expect(await buildCountryPage(env, 'poland-belarus', ORIGIN)).toBeNull();
+  expect(await buildRoutesSitemap(env, ORIGIN)).toContain('/country/belarus-poland');
+  expect(await buildRoutesIndexPage(env, ORIGIN)).toContain('href="/country/belarus-poland"');
+});
+
+it('маршрут показывает команду подписки и маркирует контакт отправителя', async () => {
+  const html = await buildRoutePage({ ...env, BOT_USERNAME: 'example_bot' }, 'grodno-varshava', ORIGIN);
+  expect(html).toContain('/watch Гродно Варшава');
+  expect(html).toContain('data-contact="sender"');
+  expect(html).toContain('просьб передать — 1');
 });

@@ -147,7 +147,7 @@ export function renderRowHtml(l: Listing, opts: RowOptions = {}): string {
     l.recurring ? '<span class="stamp stamp-recur">регулярно</span>' : null,
     archived ? '<span class="stamp stamp-expired">архив</span>' : null,
     contact
-      ? `<a class="write-link" href="${escapeHtml(contact.href)}" target="_blank" rel="noopener">${contact.kind === 'phone' ? 'позвонить' : 'написать'}</a>`
+      ? `<a class="write-link" href="${escapeHtml(contact.href)}" data-contact="${l.type === 'offer' ? 'driver' : 'sender'}" target="_blank" rel="noopener">${contact.kind === 'phone' ? 'позвонить' : 'написать'}</a>`
       : '<span class="write-link" style="cursor:default">без контакта</span>',
     opts.openLink ? `<a class="write-link" href="/item/${encodeURIComponent(l.id)}">открыть</a>` : null,
     opts.actions ? `<a class="write-link share-link" href="/item/${encodeURIComponent(l.id)}" data-copy="${escapeHtml(l.id)}">скопировать</a>` : null,
@@ -209,7 +209,7 @@ export function renderDetailHtml(l: Listing, opts: DetailOptions): string {
 
   const actions = [
     contact
-      ? `<a class="btn btn-ink btn-lg" href="${escapeHtml(contact.href)}" target="_blank" rel="noopener">${contact.kind === 'phone' ? 'позвонить' : 'написать'} ${escapeHtml(contact.label)}</a>`
+      ? `<a class="btn btn-ink btn-lg" href="${escapeHtml(contact.href)}" data-contact="${l.type === 'offer' ? 'driver' : 'sender'}" target="_blank" rel="noopener">${contact.kind === 'phone' ? 'позвонить' : 'написать'} ${escapeHtml(contact.label)}</a>`
       : null,
     `<button class="link-btn" type="button" data-report="${escapeHtml(l.id)}">пожаловаться</button>`,
     // Рычаги роста №1 и №2 (0.4.86): подписка на направление и «поделиться» с

@@ -61,7 +61,7 @@ export function carryDescription(page: CarryPage, stat: CarryBoardStat | null, r
   const dirs = routes.slice(0, 3).map((r) => `${r.from} → ${r.to}`).join(', ');
   const base = stat && stat.board > 0
     ? `${stat.board} ${plural(stat.board, 'живая заявка', 'живые заявки', 'живых заявок')}: передать ${page.acc} попуткой${dirs ? ` (${dirs})` : ''}. Договор напрямую с водителем — без посредников и комиссий.`
-    : `Нужно передать ${page.acc} попуткой? Разместите просьбу бесплатно — водители увидят её на доске и в боте, отклик обычно в тот же день.`;
+    : `Нужно передать ${page.acc} попуткой? Разместите просьбу бесплатно — водители увидят её на доске и в боте.`;
   return clip(base, DESC_MAX);
 }
 
@@ -93,7 +93,7 @@ export async function buildCarryPage(env: Env, slug: string, origin: string): Pr
 
   const lead = board > 0 && stat
     ? `Сейчас на доске <b>${board} ${plural(board, 'живая заявка', 'живые заявки', 'живых заявок')}</b> про ${escapeHtml(page.prep)}: ${stat.offers} ${plural(stat.offers, 'водитель везёт', 'водителя везут', 'водителей везут')}, ${stat.requests} ${plural(stat.requests, 'ищет', 'ищут', 'ищут')} перевозку. Новых за 30 дней — ${stat.last30}. Люди договариваются напрямую: без посредников и комиссий.`
-    : `Сейчас на доске нет живых заявок про ${escapeHtml(page.prep)} — разместите просьбу, и водители увидят её на доске и в боте; отклик обычно приходит в тот же день.`;
+    : `Сейчас на доске нет живых заявок про ${escapeHtml(page.prep)} — разместите просьбу, и водители увидят её на доске и в боте.`;
 
   // направление ведёт на страницу маршрута, если она есть (витрина или живая пара)
   const routePaths = await Promise.all(routes.map((r) => routePathFor(env, r.from, r.to).catch(() => null)));

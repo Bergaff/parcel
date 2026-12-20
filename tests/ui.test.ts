@@ -2287,7 +2287,7 @@ describe('Метрика: цели поднимаются кодом, а не в
     const link = contactLink();
     expect(link, 'кнопка «написать @ivan_waw» в карточке').not.toBeNull();
     link!.click();
-    expect(got).toEqual([[114285172, 'reachGoal', 'contact_open']]);
+    expect(got).toEqual([[114285172, 'reachGoal', 'contact_open'], [114285172, 'reachGoal', 'driver_contact']]);
     await goto('/');
   });
 

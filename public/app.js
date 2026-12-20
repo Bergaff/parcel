@@ -420,6 +420,7 @@ document.addEventListener('click', (e) => {
   // сайте → подписались у бота» (0.4.88).
   if (hit.classList && hit.classList.contains('subscribe-link')) {
     trackAction('watch_start', hit.dataset.item || '');
+    metrikaGoal('watch_start');
   }
 
   if (hit.dataset && hit.dataset.report) { e.preventDefault(); openReport(hit.dataset.report); return; }
@@ -494,7 +495,7 @@ function buildRow(l) {
         ? el('span', { class: 'stamp stamp-expired', text: 'архив' })
         : null,
       contact
-        ? el('a', { class: 'write-link', href: contact.href, target: '_blank', rel: 'noopener', text: contact.kind === 'phone' ? 'позвонить' : 'написать' })
+        ? el('a', { class: 'write-link', href: contact.href, 'data-contact': l.type === 'offer' ? 'driver' : 'sender', target: '_blank', rel: 'noopener', text: contact.kind === 'phone' ? 'позвонить' : 'написать' })
         : el('span', { class: 'write-link', style: 'cursor:default', text: 'без контакта' }),
       el('a', { class: 'write-link share-link', text: 'скопировать', onclick: (e) => { e.preventDefault(); e.stopPropagation(); copyListingLink(l); } }),
       el('a', {
@@ -601,6 +602,7 @@ function bindBoard() {
       e.preventDefault();
       const { from, to } = a.dataset;
       state.from = from; state.to = to;
+      metrikaGoal('route_search');
       $('#f-from').value = from; $('#f-to').value = to;
       loadList(true);
     });
@@ -612,6 +614,7 @@ function bindBoard() {
   });
 
   $('#search').addEventListener('submit', (e) => {
+    if (state.from || state.to) metrikaGoal('route_search');
     e.preventDefault();
     loadList(true);
   });
@@ -708,7 +711,7 @@ function renderDetail(l, meta) {
     actions.push(
       el('a', {
         class: 'btn btn-ink btn-lg',
-        href: contact.href,
+        href: contact.href, 'data-contact': l.type === 'offer' ? 'driver' : 'sender',
         target: '_blank',
         rel: 'noopener',
         text: `${contact.kind === 'phone' ? 'позвонить' : 'написать'} ${contact.label}`,
@@ -4063,15 +4066,12 @@ async function init() {
   setTimeout(() => reportMetrikaLoad(false), 3000);
   setTimeout(() => reportMetrikaLoad(true), 12000);
 
-  // Цель «открыл контакт»: делегат переживает перерисовки карточек. Канал
-  // t.me/parcel_info — не контакт заявителя, его клики цель не поднимают.
+  // Маркер ставим только на контакты объявлений, включая серверные карточки.
   document.addEventListener('click', (e) => {
-    const t = e.target;
-    const a = t && t.closest ? t.closest('a[href]') : null;
-    if (!a) return;
-    const href = a.getAttribute('href') || '';
-    if (href === 'https://t.me/parcel_info') return;
-    if (href.indexOf('https://t.me/') === 0 || href.indexOf('tel:') === 0) metrikaGoal('contact_open');
+    const link = e.target.closest?.('a[data-contact]');
+    if (!link) return;
+    metrikaGoal('contact_open');
+    metrikaGoal(link.dataset.contact === 'driver' ? 'driver_contact' : 'sender_contact');
   }, true);
 
   setToday();

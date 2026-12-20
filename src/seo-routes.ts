@@ -571,6 +571,18 @@ ${opts.body}
     <button type="button" id="cookie-ok">понятно</button>
   </div>
   <script>
+    document.addEventListener('click', function (event) {
+      try {
+        var link = event.target.closest('a[data-contact], a.subscribe-link');
+        if (!link || document.cookie.indexOf('poputka_own=1') !== -1 || typeof window.ym !== 'function') return;
+        if (link.classList.contains('subscribe-link')) {
+          window.ym(114285172, 'reachGoal', 'watch_start');
+          return;
+        }
+        window.ym(114285172, 'reachGoal', 'contact_open');
+        window.ym(114285172, 'reachGoal', link.dataset.contact === 'driver' ? 'driver_contact' : 'sender_contact');
+      } catch (_) {}
+    }, true);
     // маячок статистики: «браузер живой» — тот же сигнал, что app.js отправляет
     // с доски. У SEO-страниц своего app.js нет, поэтому шлём прямо отсюда.
     // ?s= — сигналы браузера (webdriver, экран, языки, часовой пояс, платформа):
@@ -946,7 +958,7 @@ export function routeDescription(from: string, to: string, active: number, facts
   const pair = `${from} → ${to}`;
   const base = active > 0
     ? `${active} ${plural(active, 'живая заявка', 'живые заявки', 'живых заявок')} ${pair}: ${routeDetails(facts)}.`
-    : `Сейчас по маршруту ${pair} заявок нет — разместите просьбу: водители увидят её на доске и в боте, отклик обычно в тот же день.`;
+    : `Сейчас по маршруту ${pair} заявок нет — разместите просьбу: водители увидят её на доске и в боте, срок ответа зависит от водителей.`;
   const tail = ' Передать посылку попутно, напрямую — без посредников и комиссий.';
   let out = `${base}${tail}`;
   if (out.length > DESC_MAX) out = base; // хвост не влез — остаёмся на фактах
@@ -983,7 +995,8 @@ export async function buildRoutePage(env: Env, slug: string, origin: string): Pr
   const boardUrl = `/?from=${encodeURIComponent(r.from)}&to=${encodeURIComponent(r.to)}`;
   const statsLine = [
     r.pair ? `${r.pair.active} ${plural(r.pair.active, 'заявка', 'заявки', 'заявок')} на доске` : null,
-    back.length ? `${back.length} ${plural(back.length, 'обратный рейс', 'обратных рейса', 'обратных рейсов')}` : null,
+    reverseRoute && idx.bySlug.get(reverseRoute)?.pair?.active
+      ? `в обратном направлении заявок: ${idx.bySlug.get(reverseRoute)?.pair?.active}` : null,
     r.pair?.lastmod ? `обновлено ${fmtDayShort(r.pair.lastmod)}` : null,
   ].filter(Boolean).join(' · ');
 
@@ -994,7 +1007,7 @@ export async function buildRoutePage(env: Env, slug: string, origin: string): Pr
     : '';
 
   const title = routeTitle(r.from, r.to, active);
-  const description = note?.snippet && note.snippet.length <= DESC_MAX
+  const description = active > 0 && note?.snippet && note.snippet.length <= DESC_MAX
     ? note.snippet
     : routeDescription(r.from, r.to, active, {
         withDate: main.filter((l) => l.departureDate).length,
@@ -1004,7 +1017,7 @@ export async function buildRoutePage(env: Env, slug: string, origin: string): Pr
 
   const listingsHtml = main.length > 0
     ? main.map((l) => listingCard(l, chatLinks)).join('\n')
-    : `<p class="empty-note">По этому маршруту сейчас нет активных заявок. Разместите просьбу — водители увидят её на доске и в боте, отклик обычно приходит в тот же день.</p>`;
+    : `<p class="empty-note">По этому маршруту сейчас нет активных заявок. Разместите просьбу — водители увидят её на доске и в боте.</p>`;
 
   const backHtml = back.length > 0
     ? `\n<h2 class="rule-head">Обратные рейсы ${escapeHtml(r.to)} → ${escapeHtml(r.from)}</h2>\n<div class="rows">${back.map((l) => listingCard(l, chatLinks)).join('\n')}</div>`
@@ -1043,7 +1056,9 @@ export async function buildRoutePage(env: Env, slug: string, origin: string): Pr
     <h1 class="page-title">Передать посылку ${escapeHtml(r.from)} <span class="r-arrow">→</span> ${escapeHtml(r.to)}</h1>
     <p class="route-cities">${countryFrom ?? ''}${countryTo && countryFrom !== countryTo ? ' ↔ ' + countryTo : ''}${statsLine ? ' · ' + statsLine : ''}</p>
 
-    <p class="lead">${introText(r, seed)}</p>
+    <p class="lead">${main.length ? introText(r, seed) : 'Сейчас прямых заявок нет. Можно оставить просьбу или проверить обратное и соседние направления.'}</p>
+    ${main.length ? `<p>Среди показанных объявлений по направлению ${escapeHtml(r.from)} → ${escapeHtml(r.to)} предложений водителей — ${main.filter(l => l.type === 'offer').length}, просьб передать — ${main.filter(l => l.type === 'request').length}.</p>` : ''}
+    ${env.BOT_USERNAME ? `<p><a class="subscribe-link" href="https://t.me/${escapeHtml(env.BOT_USERNAME)}?start=watch" target="_blank" rel="noopener">Получать новые заявки в Telegram по понедельникам</a>. Отправьте боту команду <code>/watch ${escapeHtml(r.from)} ${escapeHtml(r.to)}</code>.</p>` : ''}
 
     <div class="cta-row">
       <a class="btn btn-ink btn-lg" href="/new">Разместить объявление</a>
@@ -1219,6 +1234,48 @@ ${otherCities.length > 0 ? `\n    <h2 class="rule-head">Другие город�
 /* Каталоги                                                            */
 /* ------------------------------------------------------------------ */
 
+const corridors = [
+  ['belarus-poland', 'Беларусь', 'Польша', 'из Беларуси в Польшу'],
+  ['poland-belarus', 'Польша', 'Беларусь', 'из Польши в Беларусь'],
+  ['belarus-lithuania', 'Беларусь', 'Литва', 'из Беларуси в Литву'],
+  ['belarus-russia', 'Беларусь', 'Россия', 'из Беларуси в Россию'],
+  ['poland-ukraine', 'Польша', 'Украина', 'из Польши в Украину'],
+] as const;
+
+// Не создаём копию единственного маршрута. Страны определяем только по словарю.
+function countryPages(idx: RouteIndex) {
+  return corridors.map(([slug, from, to, phrase]) => {
+    const routes = [...idx.bySlug.values()]
+      .filter(r => r.pair?.active && CITY_COUNTRY[r.from]?.name === from && CITY_COUNTRY[r.to]?.name === to)
+      .sort((a, b) => b.pair!.active - a.pair!.active);
+    return { slug, from, to, phrase, routes };
+  }).filter(page => page.routes.length >= 2);
+}
+
+export async function buildCountryPage(env: Env, slug: string, origin: string): Promise<string | null> {
+  const page = countryPages(await routeIndex(env)).find(p => p.slug === slug);
+  if (!page) return null;
+  const { from, to, phrase, routes } = page;
+  const total = routes.reduce((sum, r) => sum + r.pair!.active, 0);
+  const title = `Передать посылку ${phrase}`;
+  const trail = [{ name: 'Доска', path: '/' }, { name: 'Маршруты', path: '/routes' }, { name: `${from} → ${to}` }];
+  const links = routes.map(r => ({ path: `/r/${r.slug}`, name: `${r.from} → ${r.to}`, count: r.pair!.active }));
+  const summary = `Активных объявлений — ${total}, направлений — ${routes.length}. Больше всего объявлений по маршруту ${links[0]!.name}.`;
+  return seoPageShell({
+    ...(await mastheadData(env)), adsHtml: adSlotsHtml(env), origin,
+    canonical: `${origin}/country/${slug}`, title: `${title} | ${SITE_NAME}`,
+    description: `${title} с попутчиком. ${summary}`,
+    jsonLd: [breadcrumbsLd(origin, trail), itemListLd(origin, title, links)],
+    body: `${crumbs(origin, trail)}
+      <h1 class="page-title">${title}</h1>
+      <p class="lead">${escapeHtml(summary)}</p>
+      <p>В число объявлений входят предложения водителей и просьбы отправителей. Выберите города, чтобы посмотреть даты и связаться с автором.</p>
+      <p class="related">${links.map(l => `<a href="${l.path}">${escapeHtml(l.name)} <span class="mono">${l.count}</span></a>`).join('')}</p>
+      <p>Перед поездкой проверьте правила вывоза и ввоза содержимого посылки. Согласуйте с водителем место встречи, стоимость и способ передачи получателю.</p>
+      <a class="btn btn-ink btn-lg" href="/new">Разместить объявление</a>`,
+  });
+}
+
 /** Каталог всех маршрутов /routes: витрина + живые пары из базы. */
 export async function buildRoutesIndexPage(env: Env, origin: string): Promise<string> {
   const idx = await routeIndex(env);
@@ -1266,6 +1323,7 @@ export async function buildRoutesIndexPage(env: Env, origin: string): Promise<st
     <h1 class="page-title">Маршруты передачи посылок</h1>
     <p class="route-cities">${idx.bySlug.size} ${plural(idx.bySlug.size, 'направление', 'направления', 'направлений')} · ${totalActive} ${plural(totalActive, 'заявка', 'заявки', 'заявок')} на доске</p>
     <p class="lead">Выберите направление — на странице маршрута собраны живые заявки водителей и просьбы передать посылку, а также подробности: что обычно везут, сколько это стоит и как не нарваться на мошенника. Страницы появляются сами: как только на доске возникает новая пара городов с живой заявкой.</p>
+    <p class="related">${countryPages(idx).map(p => `<a href="/country/${p.slug}">${p.from} → ${p.to}</a>`).join('')}</p>
 ${list}
     <h2 class="rule-head">Города</h2>
     <p class="related">${cityLinks}<a href="/gorod">все города →</a></p>
@@ -1379,6 +1437,9 @@ export function buildPagesSitemap(
 export async function buildRoutesSitemap(env: Env, origin: string): Promise<string> {
   const idx = await routeIndex(env);
   const entries: string[] = [];
+  for (const page of countryPages(idx)) {
+    entries.push(urlEntry(`${origin}/country/${page.slug}`, { changefreq: 'daily', priority: '0.8' }));
+  }
   for (const r of idx.bySlug.values()) {
     entries.push(urlEntry(`${origin}/r/${r.slug}`, {
       lastmod: r.pair?.lastmod || undefined,
