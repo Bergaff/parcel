@@ -816,3 +816,13 @@ export function looksLikeListing(text: string, now: Date = new Date()): boolean 
 }
 
 export { extractRoute };
+
+/** Пара городов из текста команды: «Варшава Минск», «Варшава → Минск»,
+ *  «Варшава - Минск». Возвращает нормализованные названия или null. */
+export function watchPair(text: string): [string, string] | null {
+  const cleaned = text.replace(/→|->|—|-/g, ' ').replace(/\s+/g, ' ').trim();
+  const cities = findCities(cleaned).map((c) => c.city);
+  const uniq = cities.filter((c, i) => cities.indexOf(c) === i);
+  if (uniq.length < 2) return null;
+  return [uniq[0]!, uniq[1]!];
+}

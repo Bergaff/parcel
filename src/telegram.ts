@@ -1,5 +1,5 @@
 import type { Env, Listing, ListingInput, ListingType } from './types';
-import { isMultiRoute, looksLikeListing, parseTelegramMessage, parseDate, parseRecurring, normalizeCity, isPassengerOnly, worthAiCheck, findCities } from './parser';
+import { watchPair, isMultiRoute, looksLikeListing, parseTelegramMessage, parseDate, parseRecurring, normalizeCity, isPassengerOnly, worthAiCheck, findCities } from './parser';
 import { logBotChat, WATCH_SRC } from './visit-stats';
 import { formatMatchDigest, pairListings } from './match';
 import {
@@ -2266,16 +2266,6 @@ export async function notifyListingPublished(
     await sendText(env, Number(authorChat), escapeHtml(shareTextForListing(listing, link)))
       .catch((e) => console.error('share hint failed', e));
   }
-}
-
-/** Пара городов из текста команды: «Варшава Минск», «Варшава → Минск»,
- *  «Варшава - Минск». Возвращает нормализованные названия или null. */
-function watchPair(text: string): [string, string] | null {
-  const cleaned = text.replace(/→|->|—|-/g, ' ').replace(/\s+/g, ' ').trim();
-  const cities = findCities(cleaned).map((c) => c.city);
-  const uniq = cities.filter((c, i) => cities.indexOf(c) === i);
-  if (uniq.length < 2) return null;
-  return [uniq[0]!, uniq[1]!];
 }
 
 async function cmdWatch(env: Env, chatId: number, rest: string): Promise<void> {

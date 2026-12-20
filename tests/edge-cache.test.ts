@@ -16,6 +16,7 @@ describe('что попадает в edge-кэш', () => {
     expect(edgeCacheTtl('/gorod', false)).toBe(3600);
     expect(edgeCacheTtl('/r/varshava-minsk', false)).toBe(600);
     expect(edgeCacheTtl('/gorod/grodno', false)).toBe(600);
+    expect(edgeCacheTtl('/country/belarus-poland', false)).toBe(600);
     expect(edgeCacheTtl('/item/abc', false)).toBe(300);
     expect(edgeCacheTtl('/itogi', false)).toBe(1800);
     expect(edgeCacheTtl('/itogi/2026-09', false)).toBe(3600);

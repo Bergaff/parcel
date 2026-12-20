@@ -38,6 +38,7 @@ export function edgeCacheTtl(pathname: string, hasQuery: boolean): number | null
   if (pathname === '/llms.txt') return 3600;
   if (pathname.startsWith('/r/')) return 600;
   if (pathname.startsWith('/gorod/')) return 600;
+  if (pathname.startsWith('/country/')) return 600;
   if (pathname.startsWith('/item/')) return 300;
   if (pathname.startsWith('/og/') || pathname.startsWith('/og-route/') || pathname.startsWith('/og-carry/')) return 86400;
   if (

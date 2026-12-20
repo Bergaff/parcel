@@ -19,7 +19,8 @@
  */
 import type { Env, Listing } from './types';
 import { escapeHtml } from './util';
-import { METRIKA_SNIPPET } from './metrika';
+import { watchPair } from './parser';
+import { METRIKA_ID, METRIKA_SNIPPET } from './metrika';
 import { AD_COOKIE_SENTENCE, adSlotsHtml } from './ads';
 import {
   getChatLinks, getCounts, listCityStats, listListings, listRoutePairs, listSitemapItems,
@@ -576,11 +577,11 @@ ${opts.body}
         var link = event.target.closest('a[data-contact], a.subscribe-link');
         if (!link || document.cookie.indexOf('poputka_own=1') !== -1 || typeof window.ym !== 'function') return;
         if (link.classList.contains('subscribe-link')) {
-          window.ym(114285172, 'reachGoal', 'watch_start');
+          window.ym(${METRIKA_ID}, 'reachGoal', 'watch_start');
           return;
         }
-        window.ym(114285172, 'reachGoal', 'contact_open');
-        window.ym(114285172, 'reachGoal', link.dataset.contact === 'driver' ? 'driver_contact' : 'sender_contact');
+        window.ym(${METRIKA_ID}, 'reachGoal', 'contact_open');
+        window.ym(${METRIKA_ID}, 'reachGoal', link.dataset.contact === 'driver' ? 'driver_contact' : 'sender_contact');
       } catch (_) {}
     }, true);
     // маячок статистики: «браузер живой» — тот же сигнал, что app.js отправляет
@@ -1048,6 +1049,8 @@ export async function buildRoutePage(env: Env, slug: string, origin: string): Pr
     { name: `${r.from} → ${r.to}` },
   ];
 
+  const subscription = watchPair(`${r.from} → ${r.to}`);
+  const canSubscribe = subscription?.[0] === r.from && subscription[1] === r.to;
   const countryFrom = CITY_COUNTRY[r.from]?.name ?? null;
   const countryTo = CITY_COUNTRY[r.to]?.name ?? null;
 
@@ -1058,7 +1061,7 @@ export async function buildRoutePage(env: Env, slug: string, origin: string): Pr
 
     <p class="lead">${main.length ? introText(r, seed) : 'Сейчас прямых заявок нет. Можно оставить просьбу или проверить обратное и соседние направления.'}</p>
     ${main.length ? `<p>Среди показанных объявлений по направлению ${escapeHtml(r.from)} → ${escapeHtml(r.to)} предложений водителей — ${main.filter(l => l.type === 'offer').length}, просьб передать — ${main.filter(l => l.type === 'request').length}.</p>` : ''}
-    ${env.BOT_USERNAME ? `<p><a class="subscribe-link" href="https://t.me/${escapeHtml(env.BOT_USERNAME)}?start=watch" target="_blank" rel="noopener">Получать новые заявки в Telegram по понедельникам</a>. Отправьте боту команду <code>/watch ${escapeHtml(r.from)} ${escapeHtml(r.to)}</code>.</p>` : ''}
+    ${canSubscribe && env.BOT_USERNAME ? `<p><a class="subscribe-link" href="https://t.me/${escapeHtml(env.BOT_USERNAME)}?start=watch" target="_blank" rel="noopener">Получать новые заявки в Telegram по понедельникам</a>. Отправьте боту команду <code>/watch ${escapeHtml(r.from)} ${escapeHtml(r.to)}</code>.</p>` : ''}
 
     <div class="cta-row">
       <a class="btn btn-ink btn-lg" href="/new">Разместить объявление</a>
