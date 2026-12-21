@@ -603,6 +603,7 @@ beforeAll(async () => {
     virtualConsole: vc,
   });
   win = dom.window as Win;
+  Object.assign(win, { TextEncoder });
   win.fetch = makeFetch(calls) as unknown as typeof fetch;
   win.eval(appSource);
   await settle(80); // init(): /api/config, /api/chat-links, первая отрисовка доски
@@ -2548,4 +2549,20 @@ describe('вкладка «аудитория»', () => {
     byId('admin-tab-pending').click();
     await settle(100);
   });
+});
+
+import { ridePayload, parseRide } from '../src/ride';
+it('поиск с маршрута открывает форму и передаёт боту города и тип передачи', async () => {
+  await goto('/?from=Минск&to=Варшава&ride=1&type=offer');
+  expect((byId('ride') as HTMLDetailsElement).open).toBe(true);
+  const kind = byId('ride-kind') as unknown as HTMLSelectElement;
+  kind.value = 'docs';
+  kind.dispatchEvent(new win.Event('change'));
+  const link = byId('ride-link') as HTMLAnchorElement;
+  expect(link.hidden).toBe(false);
+  const token = new URL(link.href).searchParams.get('start')!;
+  expect(token.length).toBeLessThanOrEqual(64);
+  expect(parseRide(ridePayload(token))).toMatchObject({src:'Минск',dst:'Варшава',kind:'docs'});
+  await goto('/');
+  expect(link.hidden).toBe(true);
 });

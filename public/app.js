@@ -394,6 +394,9 @@ async function route() {
     $('#f-from').value = state.from;
     $('#f-to').value = state.to;
     $('#f-date').value = state.date;
+    const ride = $('#ride');
+    if (ride && new URLSearchParams(location.search).has('ride')) ride.open = true;
+    ride?.dispatchEvent(new Event('toggle'));
     $$('.tab').forEach((t) => {
       const on = state.archive ? t.dataset.type === 'archive' : t.dataset.type === state.type;
       t.classList.toggle('on', on);
@@ -564,6 +567,55 @@ async function loadList(reset = false) {
   }
 }
 
+function bindRide() {
+  const panel = $('#ride');
+  if (!panel) return;
+  const refresh = () => {
+    const from = $('#f-from').value.trim();
+    const to = $('#f-to').value.trim();
+    const date = $('#f-date').value;
+    const link = $('#ride-link');
+    const info = $('#ride-info');
+    link.hidden = true;
+    link.removeAttribute('href');
+    if (!from || !to || from.toLowerCase() === to.toLowerCase() ||
+        ![from,to].every(c => /^[\p{L}][\p{L} .'-]{1,49}$/u.test(c))) {
+      info.textContent = 'Укажите два разных города в строке поиска выше.';
+      return;
+    }
+    const last = new Date(Date.parse(mskTodayIso()) + 30*86400000).toISOString().slice(0,10);
+    if (date && (date < mskTodayIso() || date > last)) {
+      info.textContent = 'Выберите дату в ближайшие 30 дней или очистите дату для поиска на три дня.';
+      return;
+    }
+    if (!config.botUsername) {
+      info.textContent = 'Бот пока недоступен. Попробуйте обновить страницу.';
+      return;
+    }
+    const kind = $('#ride-kind');
+    const encoded = btoa(String.fromCharCode(...new TextEncoder().encode(from+'->'+to)))
+      .replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+    const token = 'ride' + kind.selectedIndex + (date ? (Date.parse(date)/86400000).toString(36) : '0') + '_' + encoded;
+    const bot = 'https://t.me/' + config.botUsername;
+    const command = '/ride ' + from + ' → ' + to + ' | ' + date + ' | ' + kind.value;
+    link.href = token.length <= 64 ? bot+'?start='+token : bot+'?text='+encodeURIComponent(command);
+    link.hidden = false;
+    info.textContent = from+' → '+to+' · '+(date ? date.split('-').reverse().join('.') : 'ближайшие 3 дня')+
+      (token.length <= 64 ? '. Нажмите «Старт» в Telegram.' : '. Отправьте боту команду ' + command);
+  };
+  panel.addEventListener('toggle', refresh);
+  $('#ride-kind').addEventListener('change', refresh);
+  $('#search').addEventListener('input',refresh);
+  $('#search').addEventListener('change',refresh);
+  document.addEventListener('click', e => {
+    if (e.target.closest?.('#f-clear, .quick-routes a')) refresh();
+  });
+  $('#ride-link').addEventListener('click', () => metrikaGoal('ride_start'));
+
+  refresh();
+}
+
+
 function bindBoard() {
   $$('.tab').forEach((tab) => {
     tab.addEventListener('click', () => {
@@ -582,16 +634,24 @@ function bindBoard() {
   });
 
   let timer;
-  const debounce = (fn) => (e) => {
+  const search = () => {
     clearTimeout(timer);
-    timer = setTimeout(() => fn(e), 450);
+    state.from = $('#f-from').value.trim();
+    state.to = $('#f-to').value.trim();
+    state.date = $('#f-date').value;
+    loadList(true);
   };
-  $('#f-from').addEventListener('input', debounce((e) => { state.from = e.target.value.trim(); loadList(true); }));
-  $('#f-to').addEventListener('input', debounce((e) => { state.to = e.target.value.trim(); loadList(true); }));
-  $('#f-date').addEventListener('change', (e) => { state.date = e.target.value; loadList(true); });
-  $('#f-go').addEventListener('click', () => loadList(true));
+  const debounce = () => {
+    clearTimeout(timer);
+    timer = setTimeout(search, 450);
+  };
+  $('#f-from').addEventListener('input', debounce);
+  $('#f-to').addEventListener('input', debounce);
+  $('#f-date').addEventListener('change', search);
+  $('#f-go').addEventListener('click', search);
 
   $('#f-clear').addEventListener('click', () => {
+    clearTimeout(timer);
     state.from = ''; state.to = ''; state.date = '';
     $('#f-from').value = ''; $('#f-to').value = ''; $('#f-date').value = '';
     loadList(true);
@@ -614,9 +674,9 @@ function bindBoard() {
   });
 
   $('#search').addEventListener('submit', (e) => {
-    if (state.from || state.to) metrikaGoal('route_search');
     e.preventDefault();
-    loadList(true);
+    search();
+    if (state.from || state.to) metrikaGoal('route_search');
   });
 }
 
@@ -4118,6 +4178,7 @@ async function init() {
     if (sub) sub.textContent = `Модерация заявок · v${config.version}`;
   }
 
+  bindRide();
   await route();
 }
 

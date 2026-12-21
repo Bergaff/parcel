@@ -61,6 +61,8 @@ run_worker_first = [
   "/country/*",
   "/gorod",
   "/gorod/*",
+  "/segodnya",
+  "/zavtra",
   "/routes",
   "/itogi",
   "/itogi/*",

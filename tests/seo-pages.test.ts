@@ -19,8 +19,9 @@ const db = vi.hoisted(() => ({
 }));
 
 vi.mock('../src/store', () => ({
-  listListings: async (_env: unknown, filter: { from?: string; to?: string; perPage?: number } = {}) => {
+  listListings: async (_env: unknown, filter: { date?: string; type?: string; from?: string; to?: string; perPage?: number } = {}) => {
     let items = db.listings.filter((l) =>
+      (!filter.date || filter.date === l.departureDate) && (!filter.type || filter.type === l.type) &&
       (!filter.from || l.fromCity === filter.from) && (!filter.to || l.toCity === filter.to));
     const perPage = filter.perPage ?? 20;
     const hasMore = items.length > perPage;
@@ -38,7 +39,7 @@ vi.mock('../src/store', () => ({
 }));
 
 import {
-  buildCountryPage, buildCitiesIndexPage, buildCityPage, buildItemsSitemap, buildPagesSitemap, buildRoutePage,
+  buildDayPage, buildCountryPage, buildCitiesIndexPage, buildCityPage, buildItemsSitemap, buildPagesSitemap, buildRoutePage,
   buildRoutesIndexPage, buildRoutesSitemap, buildSitemapXml, cityPathFor, clearRouteIndexCache,
   footRoutes, knownCities, resolveCity, resolveRoute, resolveRouteAlias, routeDescription,
   routeAltSlugs, routePathFor, routeTitle, SEO_ROUTES, tripBlock, tripFaq,
@@ -736,4 +737,20 @@ it('маршрут показывает команду подписки и ма�
   expect(html).toContain('/watch Гродно Варшава');
   expect(html).toContain('data-contact="sender"');
   expect(html).toContain('просьб передать — 1');
+});
+
+it('сегодня и завтра отбирают только предложения водителей по минской дате', async () => {
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date('2030-05-19T21:05:00Z'));
+    db.listings.push(listing({id:'next-day',departureDate:'2030-05-21'}));
+    const today = await buildDayPage(env,ORIGIN,false);
+    const tomorrow = await buildDayPage(env,ORIGIN,true);
+    expect(today).toContain('/item/b5023c82-e043-4863-9fae-ee19a095f211');
+    expect(today).not.toContain('/item/l-2');
+    expect(today).not.toContain('/item/next-day');
+    expect(tomorrow).toContain('/item/next-day');
+    expect(tomorrow).toContain('date=2030-05-21&amp;ride=1');
+    expect(tomorrow).toContain(ORIGIN+'/zavtra');
+  } finally { vi.useRealTimers(); }
 });

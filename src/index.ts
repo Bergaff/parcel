@@ -19,6 +19,8 @@ import {
 import { getIp, rateLimit, sanitizeCity, sanitizeText, escapeHtml, hasContactHint, isRussianCity, mskTodayIso, normalizeContacts, countryInsteadOfCity, countryNotCityMessage } from './util';
 import { groupDuplicates } from './dedupe';
 import { contactKeyOf, filterHiddenPairs, formatMatchDigest, listingSnapshot, loadHiddenContacts, pairListings, setHiddenContacts } from './match';
+import { cleanRides } from './ride';
+import { buildDayPage } from './seo-routes';
 import { forumReachStats, handleTelegramUpdate, notifyAdmins, notifyAdminsConflict, notifyAdminsDigest, notifyAdminsHiddenRequest, notifyAdminsReport, notifyListingPublished, sendRouteDigests } from './telegram';
 import { renderOgImage, renderRouteOg } from './og';
 import { cacheableStatus, edgeCache, edgeCacheControl, edgeCacheKey, edgeCacheTtl } from './edge-cache';
@@ -594,6 +596,9 @@ app.get('/r/:slug', async (c) => {
   c.header('Cache-Control', 'public, max-age=0, s-maxage=600');
   return c.html(html);
 });
+
+app.get('/segodnya', async c => c.html(await buildDayPage(c.env, siteOrigin(c.env, c.req.url), false)));
+app.get('/zavtra', async c => c.html(await buildDayPage(c.env, siteOrigin(c.env, c.req.url), true)));
 
 app.get('/country/:slug', async (c) => {
   const html = await buildCountryPage(c.env, c.req.param('slug'), siteOrigin(c.env, c.req.url));
@@ -1802,6 +1807,7 @@ app.onError((err, c) => {
 const worker = {
   fetch: app.fetch,
   scheduled: async (_event: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> => {
+    await cleanRides(env).catch(e => console.error('cleanRides failed', e));
     // Снимок итогов сохраняем ДО чистки архива: удалённые объявления
     // не должны «съедать» цифры месяца, который уже закрыт.
     try {

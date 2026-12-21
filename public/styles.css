@@ -943,3 +943,11 @@ button { font-family: inherit; }
   /* сеть может вставить свой iframe или картинку — в зарезервированном окне */
   .ad-slot iframe, .ad-slot img, .ad-slot ins, .ad-slot div { max-width: 100%; }
 }
+
+.ride-days, #ride { font-size: 15px; margin: 12px 0; }
+#ride summary { color: var(--accent); cursor: pointer; font-weight: 600; }
+#ride[open] { border-left: 2px solid var(--accent); padding-left: 14px; }
+#ride p { max-width: 62ch; line-height: 1.5; margin: 10px 0; }
+#ride select { font: inherit; color: inherit; background: var(--paper); padding: 5px; }
+#ride-link { font-weight: 600; color: var(--accent); }
+#ride p:last-child { color: var(--muted); font-size: 13px; }

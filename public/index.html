@@ -98,6 +98,22 @@
         <button type="button" class="link-btn" id="f-clear">сбросить</button>
       </form>
 
+      <div class="ride-days">Кто едет <a href="/segodnya">сегодня</a> · <a href="/zavtra">завтра</a></div>
+      <details id="ride">
+        <summary>Сообщить, когда появится водитель</summary>
+        <p>Укажите выше города и дату выезда по Минску. Без даты ищем на ближайшие три дня, включая сегодня.</p>
+        <label>Что передать
+          <select id="ride-kind">
+            <option value="any">Любая передача</option><option value="docs">Документы</option>
+            <option value="parcel">Посылка</option><option value="things">Вещи</option>
+            <option value="tech">Техника</option><option value="medicine">Лекарства</option>
+          </select>
+        </label>
+        <p id="ride-info" aria-live="polite"></p>
+        <a id="ride-link" hidden target="_blank" rel="noopener">Включить поиск в Telegram →</a>
+        <p>Только новые объявления с датой. Категорию определяем по словам водителя. Один активный поиск, новый заменит предыдущий. Остановить в боте — /stopride.</p>
+      </details>
+
       <!-- ссылки ведут на витринные страницы маршрутов: поисковик по ним
            индексирует каталог, а клик без перезагрузки фильтрует доску (app.js) -->
       <p class="quick-routes">

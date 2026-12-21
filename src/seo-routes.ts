@@ -18,6 +18,7 @@
  * в sitemap они попадают автоматически.
  */
 import type { Env, Listing } from './types';
+import { mskDayIso } from './util';
 import { escapeHtml } from './util';
 import { watchPair } from './parser';
 import { METRIKA_ID, METRIKA_SNIPPET } from './metrika';
@@ -1061,6 +1062,7 @@ export async function buildRoutePage(env: Env, slug: string, origin: string): Pr
 
     <p class="lead">${main.length ? introText(r, seed) : 'Сейчас прямых заявок нет. Можно оставить просьбу или проверить обратное и соседние направления.'}</p>
     ${main.length ? `<p>Среди показанных объявлений по направлению ${escapeHtml(r.from)} → ${escapeHtml(r.to)} предложений водителей — ${main.filter(l => l.type === 'offer').length}, просьб передать — ${main.filter(l => l.type === 'request').length}.</p>` : ''}
+    <p><a href="${boardUrl}&amp;type=offer&amp;ride=1" rel="nofollow">Искать водителя и получать новые предложения сразу</a></p>
     ${canSubscribe && env.BOT_USERNAME ? `<p><a class="subscribe-link" href="https://t.me/${escapeHtml(env.BOT_USERNAME)}?start=watch" target="_blank" rel="noopener">Получать новые заявки в Telegram по понедельникам</a>. Отправьте боту команду <code>/watch ${escapeHtml(r.from)} ${escapeHtml(r.to)}</code>.</p>` : ''}
 
     <div class="cta-row">
@@ -1237,6 +1239,30 @@ ${otherCities.length > 0 ? `\n    <h2 class="rule-head">Другие город�
 /* Каталоги                                                            */
 /* ------------------------------------------------------------------ */
 
+export async function buildDayPage(env: Env, origin: string, tomorrow: boolean) {
+  const date = mskDayIso(Date.now() + (tomorrow ? 86400000 : 0));
+  const when = tomorrow ? 'завтра' : 'сегодня';
+  const path = tomorrow ? '/zavtra' : '/segodnya';
+  const title = `Кто едет ${when}, ${fmtDayShort(date)} — попутные передачи`;
+  const [{items,hasMore}, chats, masthead] = await Promise.all([
+    listListings(env, {type:'offer', date, perPage: 30}),
+    getChatLinks(env).catch(() => ({})), mastheadData(env),
+  ]);
+  const board = `/?type=offer&amp;date=${date}`;
+  return seoPageShell({
+    ...masthead, adsHtml: adSlotsHtml(env), origin, canonical: origin + path,
+    title, description: `Водители с выездом ${when}, ${fmtDayShort(date)}. Выберите маршрут и договоритесь о передаче напрямую.`,
+    jsonLd: items.length ? [itemListLd(origin,title,items.map(l => ({path:'/item/'+encodeURIComponent(l.id),name:l.fromCity+' → '+l.toCity})))] : [],
+    body: `<p class="doc-date">Выезды · по минскому времени</p>
+      <h1 class="page-title">${title}</h1>
+      <div class="cta-row"><a class="btn btn-line" href="${tomorrow ? '/segodnya' : '/zavtra'}">${tomorrow ? 'Сегодня' : 'Завтра'}</a>
+      <a class="btn btn-ink" href="${board}&amp;ride=1">Искать по городам и получать уведомления</a></div>
+      <div class="rows">${items.length ? items.map(l => listingCard(l,chats)).join('') : '<p class="empty-note">Пока нет водителей с такой датой выезда. Выберите города и включите уведомления в Telegram.</p>'}</div>
+      ${hasMore ? `<p><a href="${board}">Все предложения на ${fmtDayShort(date)}</a></p>` : ''}`,
+  });
+}
+
+
 const corridors = [
   ['belarus-poland', 'Беларусь', 'Польша', 'из Беларуси в Польшу'],
   ['poland-belarus', 'Польша', 'Беларусь', 'из Польши в Беларусь'],
@@ -1409,6 +1435,8 @@ export function buildPagesSitemap(
 ): string {
   const pages: Array<[string, string, string]> = [
     ['/', 'hourly', '1.0'],
+    ['/segodnya', 'hourly', '0.8'],
+    ['/zavtra', 'hourly', '0.8'],
     ['/routes', 'daily', '0.9'],
     ['/gorod', 'daily', '0.9'],
     ['/how', 'monthly', '0.6'],

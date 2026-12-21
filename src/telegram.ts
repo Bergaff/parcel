@@ -1,3 +1,4 @@
+import { alertRides, changeRide, ridePayload } from './ride';
 import type { Env, Listing, ListingInput, ListingType } from './types';
 import { watchPair, isMultiRoute, looksLikeListing, parseTelegramMessage, parseDate, parseRecurring, normalizeCity, isPassengerOnly, worthAiCheck, findCities } from './parser';
 import { logBotChat, WATCH_SRC } from './visit-stats';
@@ -1032,6 +1033,10 @@ async function handlePrivateText(env: Env, msg: TgMessage): Promise<void> {
         // диплинк с сайта (t.me/bot?start=watch_<id>): человек попросил
         // сообщить, когда его заявку опубликуют. Отвечаем по делу, без простыни /help
         const deep = cmd === '/start' ? (parts[1] ?? '') : '';
+        if (deep.startsWith('ride')) {
+          await sendText(env, chatId, await changeRide(env, chatId, ridePayload(deep)));
+          break;
+        }
         if (deep === 'watch') {
           // кнопка «подписаться на направление» на карточке сайта ведёт сюда
           await sendText(env, chatId,
@@ -1053,6 +1058,7 @@ async function handlePrivateText(env: Env, msg: TgMessage): Promise<void> {
           `Привет! Я бот доски попутных передач посылок.\n\n` +
           `• <b>/post</b>: разместить объявление\n` +
           `• <b>/поиск город</b>: заявки по городу — что везут и что нужно передать (город — по-русски)\n` +
+          '• <b>/ride Минск → Варшава</b> — новые предложения водителей на ближайшие три дня. Остановить: /stopride\n' +
           `• <b>/watch Варшава Минск</b>: подписка на направление — по понедельникам пришлю новые заявки этого маршрута за неделю (<code>/watches</code> — список, <code>/unwatch Город Город</code> — отписка)\n` +
           `• <b>/репорт</b>: пожаловаться на объявление (номер или ссылка) или на что угодно другое\n` +
           `• <b>/связи номер</b>: встречные рейсы и похожие заявки — полезно владельцам чатов\n` +
@@ -1192,6 +1198,10 @@ async function handlePrivateText(env: Env, msg: TgMessage): Promise<void> {
         await cmdStats(env, msg, cmdText.split(/\s+/).slice(1).join(' '));
         break;
       }
+      case '/ride':
+      case '/stopride':
+        await sendText(env, chatId, await changeRide(env, chatId, cmd === '/stopride' ? null : parts.slice(1).join(' ')));
+        break;
       case '/watch':
       case '/следить':
       case '/подписка': {
@@ -2228,6 +2238,7 @@ export async function notifyListingPublished(
   listing: Listing,
   opts: { notifyAuthor?: boolean } = {}
 ): Promise<void> {
+  await alertRides(env, listing, sendTextChecked).catch(e => console.error('ride alerts failed', e));
   // ссылка с превью в «комнату» направления (форум-канал, если настроен)
   await broadcastListingToForum(env, listing).catch((e) => console.error('forum broadcast failed', e));
   const site = (env.SITE_URL ?? '').replace(/\/$/, '');

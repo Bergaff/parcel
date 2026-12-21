@@ -161,3 +161,38 @@ describe.skipIf(!Sqlite)('listNewListingsForRoute — тело дайджест�
     expect(await listNewListingsForRoute(h.env, 'варшава', 'минск', 7, 3)).toEqual([]);
   });
 });
+
+import { changeRide, alertRides, parseRide, cleanRides } from '../src/ride';
+import { mskTodayIso } from '../src/util';
+import type { Listing } from '../src/types';
+
+describe.skipIf(!Sqlite)('срочный поиск', () => {
+  it('граница суток по Минску, календарные даты и срок', () => {
+    const now = Date.parse('2026-02-27T21:00:00Z');
+    expect(parseRide('Минск → Брест',now)).toMatchObject({ first:'2026-02-28',last:'2026-03-02' });
+    expect(parseRide('Минск → Брест | завтра',now)?.first).toBe('2026-03-01');
+    for (const date of ['2026-02-27','2026-02-29','2026-04-15']) expect(parseRide('Минск → Брест | '+date,now)).toBeNull();
+  });
+  it('публикация через промежуточный город, дубли, фильтр, отмена и очистка', async () => {
+    const { env, db } = harness();
+    const item = { id:'item1',type:'offer',fromCity:'Минск',toCity:'Варшава',stops:['Минск','Брест','Варшава'],
+      departureDate:mskTodayIso(),description:'Возьму документы',status:'published' } as Listing;
+    await changeRide(env,11,'Брест → Варшава | сегодня | docs');
+    await changeRide(env,12,'Варшава → Брест');
+    await changeRide(env,13,'Минск → Брест | сегодня | tech');
+    const sent: number[] = [];
+    const send = async (_env:Env,chat:number) => {sent.push(chat); return {ok:true,code:0};};
+    for (const variant of [{hidden:true},{type:'request'},{departureDate:null},{status:'pending'},{sourceChatId:'11'}]) {
+      await alertRides(env,{...item,...variant} as Listing,send);
+    }
+    expect(sent).toEqual([]);
+    await Promise.all([alertRides(env,item,send),alertRides(env,item,send)]);
+    expect(sent).toEqual([11]);
+    await changeRide(env,11,null);
+    await alertRides(env,{...item,id:'next'},send);
+    expect(sent).toEqual([11]);
+    db.exec("UPDATE ride_alerts SET last='2000-01-01'");
+    await cleanRides(env);
+    expect(db.prepare('SELECT * FROM ride_alerts').all()).toHaveLength(0);
+  });
+});
