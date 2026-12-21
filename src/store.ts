@@ -2459,7 +2459,31 @@ const VISIBLE_WHERE = `(
 /** Активная заявка: на доске прямо сейчас (не архив). */
 const ACTIVE_EXPR = `CASE WHEN status = 'published' AND (departure_date IS NULL OR departure_date >= date('now', '+3 hours') OR recurring IS NOT NULL) THEN 1 ELSE 0 END`;
 
+type RouteDay = { day:string; from_city:string; to_city:string; n:number };
+type DailyHistory = { since:string; through:string; rows:RouteDay[] };
+
+// Ночью до чистки архива фиксируем завершившиеся дни. Повторный запуск
+// не перезаписывает историю оставшимися после удаления объявлениями.
+export async function saveRouteDays(env:Env) {
+  const today = mskTodayIso();
+  const through = mskDayIso(Date.now()-86400000);
+  const cutoff = mskDayIso(Date.now()-29*86400000);
+  const old = await env.KV.get<DailyHistory>('growth:days','json');
+  if (old && old.through >= through) return;
+  const rows = await env.DB.prepare(`SELECT date(COALESCE(published_at,created_at),'+3 hours') AS day,
+      from_city,to_city,COUNT(*) AS n FROM listings
+    WHERE status IN ('published','expired') AND COALESCE(hidden,0)=0
+      AND date(COALESCE(published_at,created_at),'+3 hours') BETWEEN ? AND ?
+    GROUP BY day,from_city,to_city`).bind(cutoff,through).all<RouteDay>();
+  const history:DailyHistory = {
+    since:old?.since ?? today, through,
+    rows:[...(old?.rows ?? []).filter(r=>r.day>=cutoff),...rows.results.filter(r=>!old || r.day>old.through)],
+  };
+  await env.KV.put('growth:days',JSON.stringify(history),{expirationTtl:35*86400});
+}
+
 export interface RoutePair {
+  recent?: { partial?:boolean; week: number; month: number; today: number; tomorrow: number };
   fromCity: string;
   toCity: string;
   /** сколько заявок видно на сайте (активные + архив недели) */
@@ -2476,26 +2500,50 @@ export interface RoutePair {
  * пустые страницы — это тонкий контент, который поисковик не любит.
  */
 export async function listRoutePairs(env: Env, limit = 500): Promise<RoutePair[]> {
+  const history = env.KV?.get ? await env.KV.get<DailyHistory>('growth:days','json').catch(()=>null) : null;
+  const week = mskDayIso(Date.now()-6*86400000);
+  const month = mskDayIso(Date.now()-29*86400000);
+  const previous = new Map<string,{week:number;month:number}>();
+  for (const row of history?.rows ?? []) {
+    if (row.day < month) continue;
+    const k = JSON.stringify([row.from_city,row.to_city]);
+    const counts = previous.get(k) ?? {week:0,month:0};
+    counts.month += row.n;
+    if (row.day >= week) counts.week += row.n;
+    previous.set(k,counts);
+  }
+  const after = history?.through ?? '';
   const res = await env.DB.prepare(
     `SELECT from_city, to_city,
-            COUNT(*) AS total,
+            SUM(CASE WHEN ${VISIBLE_WHERE} THEN 1 ELSE 0 END) AS total,
+            SUM(CASE WHEN date(COALESCE(published_at,created_at),'+3 hours') > ? AND date(COALESCE(published_at,created_at),'+3 hours') >= ? THEN 1 ELSE 0 END) AS week_count,
+            SUM(CASE WHEN date(COALESCE(published_at,created_at),'+3 hours') > ? AND date(COALESCE(published_at,created_at),'+3 hours') >= ? THEN 1 ELSE 0 END) AS month_count,
+            SUM(CASE WHEN type='offer' AND status='published' AND departure_date=date('now','+3 hours') THEN 1 ELSE 0 END) AS offers_today,
+            SUM(CASE WHEN type='offer' AND status='published' AND departure_date=date('now','+3 hours','+1 day') THEN 1 ELSE 0 END) AS offers_tomorrow,
             SUM(${ACTIVE_EXPR}) AS active,
             MAX(COALESCE(published_at, created_at)) AS lastmod
        FROM listings
-      WHERE ${VISIBLE_WHERE}
+      WHERE (hidden IS NULL OR hidden != 1) AND status IN ('published','expired')
       GROUP BY from_city, to_city
      HAVING active >= 1
       ORDER BY active DESC, total DESC, from_city
       LIMIT ?`
-  ).bind(Math.min(1000, Math.max(1, limit))).all();
+  ).bind(after,week,after,month,Math.min(1000, Math.max(1, limit))).all();
 
-  return ((res.results ?? []) as unknown as Array<Record<string, unknown>>).map((r) => ({
-    fromCity: String(r.from_city),
-    toCity: String(r.to_city),
-    total: Number(r.total ?? 0),
-    active: Number(r.active ?? 0),
-    lastmod: String(r.lastmod ?? '').slice(0, 10),
-  }));
+  return (res.results ?? []).map(r => {
+    const past = previous.get(JSON.stringify([r.from_city,r.to_city]));
+    return {
+      fromCity: String(r.from_city), toCity: String(r.to_city),
+      total: Number(r.total ?? 0), active: Number(r.active ?? 0),
+      recent: {
+        week: (past?.week ?? 0) + Number(r.week_count),
+        month: (past?.month ?? 0) + Number(r.month_count),
+        partial: !history || history.since > month,
+        today: Number(r.offers_today), tomorrow: Number(r.offers_tomorrow),
+      },
+      lastmod: String(r.lastmod ?? '').slice(0, 10),
+    };
+  });
 }
 
 export interface CityStat {

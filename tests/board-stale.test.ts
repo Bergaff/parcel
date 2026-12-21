@@ -308,3 +308,29 @@ describe('GET /api/admin/listings?tab=board: застаревшие в отве�
     expect(res.status).toBe(401);
   });
 });
+
+import { listRoutePairs } from '../src/store';
+it.skipIf(!Sqlite)('сводка маршрута учитывает свежий архив, исключает скрытые и отделяет выезды от просьб',async()=>{
+  const {env,db}=sqliteEnv();
+  db.exec(`INSERT INTO listings (from_city,to_city,type,status,departure_date,published_at,hidden) VALUES
+    ('Минск','Брест','offer','published',date('now','+3 hours'),datetime('now'),0),
+    ('Минск','Брест','offer','published',date('now','+3 hours','+1 day'),datetime('now'),1),
+    ('Минск','Брест','request','published',date('now','+3 hours','+1 day'),datetime('now'),0),
+    ('Минск','Брест','offer','expired',date('now','-12 days'),datetime('now','-13 days'),0)`);
+  expect((await listRoutePairs(env))[0]).toMatchObject({active:2,total:2,recent:{week:2,month:3,today:1,tomorrow:0}});
+});
+
+import { saveRouteDays } from '../src/store';
+it.skipIf(!Sqlite)('срез до очистки переживает удаление и повторный запуск без двойного подсчёта',async()=>{
+  const {env,db}=sqliteEnv();
+  let value='';
+  env.KV={get:async()=>value ? JSON.parse(value) : null,put:async(_k:string,v:string)=>{value=v;}} as unknown as Env['KV'];
+  db.exec(`INSERT INTO listings (id,from_city,to_city,type,status,departure_date,published_at,hidden) VALUES
+    ('live','Минск','Брест','offer','published',date('now','+3 hours'),datetime('now'),0),
+    ('old','Минск','Брест','offer','expired',date('now','-12 days'),datetime('now','-13 days'),0)`);
+  await saveRouteDays(env);
+  expect((await listRoutePairs(env))[0]?.recent?.month).toBe(2);
+  db.exec("DELETE FROM listings WHERE id='old'");
+  await saveRouteDays(env);
+  expect((await listRoutePairs(env))[0]?.recent).toMatchObject({week:1,month:2,partial:true});
+});

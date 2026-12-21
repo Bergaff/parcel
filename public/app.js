@@ -3442,6 +3442,26 @@ async function renderAdminSeo() {
 
   listEl.replaceChildren();
 
+  const snapshots = data.growth || [];
+  const card = el('section', { class:'admin-card' }, [
+    el('h3', { text:'Поиск и изменения сайта' }),
+    el('p', {class:'empty-note',text:'Ежедневно, с задержкой данных в 4 дня. История за 90 запусков. Изменения трафика сами по себе не доказывают эффект обновления.'}),
+    el('button', {class:'btn btn-line', text:'Обновить сводку', onclick:()=>adminSeoCheck('/api/admin/seo/growth')}),
+  ]);
+  if (!snapshots.length) card.append(el('p',{text:'Пока нет сводок. Запустите первую проверку.'}));
+  for (const [i,s] of snapshots.entries()) {
+    const row = el('details',{},[
+      el('summary',{text:s.day}),
+      ...s.report.split('\n').map(text=>el('p',{text})),
+      el('p',{text:'На главной: '+s.top.join(', ')}),
+      el('p',{text:'Без прямых заявок: '+(s.empty.join(', ') || 'нет')}),
+      el('p',{text:'Проверить совпадения: '+(s.duplicates.join(', ') || 'нет')}),
+    ]);
+    row.open = i === 0;
+    card.append(row);
+  }
+  listEl.append(card);
+
   /* --- позиции (SerpApi) --- */
   const serpRows = (data.serp && data.serp.queries) || [];
   const found = serpRows.filter((q) => q.last && q.last.position != null).length;
@@ -3537,7 +3557,7 @@ async function adminSeoCheck(path) {
       toast(data.error || 'Не получилось проверить.');
     } else {
       const s = data.summary;
-      toast(s && s.cc
+      toast(s?.growth ? `Проверено направлений: ${s.checked}.` : s && s.cc
         ? `Готово: Common Crawl ${s.cc.map((x) => x.pages).join('/')} стр., Wayback ${s.wayback.pages} стр.`
         : `Готово: проверено ${s.checked}, в топ-20 — ${s.found}.`);
     }

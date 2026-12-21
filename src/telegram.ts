@@ -2723,3 +2723,11 @@ export async function handleTelegramUpdate(env: Env, update: TgUpdate): Promise<
     return { ok: false, retry };
   }
 }
+
+/** Метрики сайта доступны только одному администратору в личном чате. */
+export async function sendSeoReport(env: Env, report: string) {
+  const ids = admins(env);
+  const owner = env.SEO_CHAT_ID || ids.find(id => /^\d+$/.test(id));
+  if (!owner || !ids.includes(owner) || !/^\d+$/.test(owner) || !env.BOT_TOKEN) return false;
+  return (await sendTextChecked(env, Number(owner), escapeHtml(report.slice(0,3500)))).ok;
+}

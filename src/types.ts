@@ -36,6 +36,13 @@ export interface Env {
   AI_BASE_URL?: string;
   /** Ключ serpapi.com — включает трекер позиций (бесплатный тариф: 100 поисков/мес). */
   SERPAPI_KEY?: string;
+  GSC_CLIENT_ID?: string;
+  GSC_CLIENT_SECRET?: string;
+  GSC_REFRESH_TOKEN?: string;
+  GSC_PROPERTY?: string;
+  YANDEX_WEBMASTER_TOKEN?: string;
+  YANDEX_HOST_ID?: string;
+  SEO_CHAT_ID?: string;
   /** Логин и пароль страницы /mediakit (статистика для рекламных бирж). */
   MEDIA_LOGIN?: string;
   MEDIA_PASSWORD?: string;

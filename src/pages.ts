@@ -14,7 +14,7 @@ import { escapeHtml } from './util';
 import { plural, fmtDayShort, fmtPeriod, fmtPeriodGen, currentPeriod } from './format';
 import { breadcrumbsLd, itemListLd, listingLd, webSiteLd, faqPageLd, SITE_NAME } from './seo';
 import { isArchived, renderDetailHtml, renderRowsHtml, renderShell, readShellTemplate, type View } from './ssr';
-import { seoPageShell, routePathFor, mastheadData } from './seo-routes';
+import { growthRoutes, seoPageShell, routePathFor, mastheadData } from './seo-routes';
 import { METRIKA_SNIPPET } from './metrika';
 import { adSlotsHtml } from './ads';
 import { listMonthStats, refreshStats, parseMonthPayload, fallbackSummary, type MonthStat } from './stats';
@@ -221,7 +221,7 @@ export async function buildHomePage(env: Env, origin: string, url: URL): Promise
     ? await routePathFor(env, f.from, f.to)
     : null;
 
-  const html = await renderShell(env, {
+  let html = await renderShell(env, {
     view: 'list',
     title,
     description,
@@ -246,6 +246,15 @@ export async function buildHomePage(env: Env, origin: string, url: URL): Promise
     ],
   });
 
+  if (!filtered) {
+    const popular = await growthRoutes(env).catch(() => null);
+    if (popular?.ranked.length) {
+      const links = popular.ranked.slice(0,6).map(r =>
+        `<a href="/r/${r.slug}" data-from="${escapeHtml(r.from)}" data-to="${escapeHtml(r.to)}">${escapeHtml(r.from)} → ${escapeHtml(r.to)}</a>`);
+      html = html.replace(/<p class="quick-routes">[\s\S]*?<\/p>/, () =>
+        `<p class="quick-routes">Сейчас на доске: ${links.join(' · ')}</p>`);
+    }
+  }
   return {
     html,
     // главная живая: надолго не кэшируем

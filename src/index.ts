@@ -2,9 +2,11 @@ import { Hono } from 'hono';
 import type { Env, ListingInput, ListingType } from './types';
 import { normalizeCity, parseRecurring } from './parser';
 import { renderListingsCsv } from './listing-csv';
-import { STALE_BOARD_DAYS, addReport, archiveExpired, autoPublishStats, clearRejected, countPending, createListing, createListingSafe, deleteListing, deleteListings, deleteMatchRun, deleteSetting, findDuplicate, listForDuplicateSweep, ensureChatLinksTable, findRelated, gatherWatchStats, getChatLinks, getSetting, isAdminOrigin, isHiddenRequestInput, lastAiRunAt, lastSerpCheckAt, listAiRuns, listDailyStats, listCarryStats, carryCategoryBoard, itemViewWindows, listMostViewed, listTopUsernames, listRejected, listSerpHistory, listSerpQueries, isPersonOrigin, listPending, loadStatsSnapshots, pruneDuplicatePending, pruneMatchRuns, pruneRejected, pruneStalePending, archiveFarDepartures, publicListing, relatedListings, getCounts, getListingById, bumpListingView, getMatchRun, listAdminBoard, listAllForExport, countFarDepartures, countStaleBoard, listForMatching, listMatchRuns, listListings, listSourceChats, resetForumStats, saveMatchRun, scrubContactUsernames, setListingPin, setSetting, updateListing, updateListingStatus, upsertChatLink } from './store';
+import { saveRouteDays, STALE_BOARD_DAYS, addReport, archiveExpired, autoPublishStats, clearRejected, countPending, createListing, createListingSafe, deleteListing, deleteListings, deleteMatchRun, deleteSetting, findDuplicate, listForDuplicateSweep, ensureChatLinksTable, findRelated, gatherWatchStats, getChatLinks, getSetting, isAdminOrigin, isHiddenRequestInput, lastAiRunAt, lastSerpCheckAt, listAiRuns, listDailyStats, listCarryStats, carryCategoryBoard, itemViewWindows, listMostViewed, listTopUsernames, listRejected, listSerpHistory, listSerpQueries, isPersonOrigin, listPending, loadStatsSnapshots, pruneDuplicatePending, pruneMatchRuns, pruneRejected, pruneStalePending, archiveFarDepartures, publicListing, relatedListings, getCounts, getListingById, bumpListingView, getMatchRun, listAdminBoard, listAllForExport, countFarDepartures, countStaleBoard, listForMatching, listMatchRuns, listListings, listSourceChats, resetForumStats, saveMatchRun, scrubContactUsernames, setListingPin, setSetting, updateListing, updateListingStatus, upsertChatLink } from './store';
 import { holdReasons } from './auto-publish';
 import type { SerpCheck } from './store';
+import { collectGrowth, growthHistory, growthReport } from './growth';
+import { sendSeoReport } from './telegram';
 import { runAiVisibilityCheck, runSerpCheck, siteDomain } from './seo-watch';
 import { buildCarryHubPage, buildCarryPage, buildLlmsTxt, carryOgSpec, carryWordsFor } from './seo-carry';
 import { carryPaths, resolveCarryPage } from './carry-pages';
@@ -1081,6 +1083,9 @@ app.get('/api/admin/seo', async (c) => {
     return { ...q, last: list[0] ?? null, prev: list[1] ?? null };
   });
   return c.json({
+    growth: await growthHistory(c.env).then(log => log.map((s,i) => ({
+      day:s.day, report:growthReport(s,log[i+1],log),top:s.top, empty:s.empty,duplicates:s.duplicates,
+    }))).catch(() => []),
     domain: siteDomain(c.env.SITE_URL),
     ai: { runs: aiRuns },
     serp: {
@@ -1089,6 +1094,16 @@ app.get('/api/admin/seo', async (c) => {
       lastCheckAt: history[0]?.checkedAt ?? null,
     },
   });
+});
+
+app.post('/api/admin/seo/growth', async c => {
+  if (!await seoCheckGate(c.env,'growth:lock')) return c.json({error:'Повторите через полчаса.'},429);
+  try {
+    const [snapshot] = await collectGrowth(c.env);
+    return c.json({ok:true,summary:{growth:true,checked:snapshot!.active}});
+  } catch {
+    return c.json({error:'Не удалось сохранить сводку. Проверьте KV и D1.'},503);
+  }
 });
 
 app.post('/api/admin/seo/ai-check', async (c) => {
@@ -1808,6 +1823,18 @@ const worker = {
   fetch: app.fetch,
   scheduled: async (_event: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> => {
     await cleanRides(env).catch(e => console.error('cleanRides failed', e));
+    await saveRouteDays(env).catch(() => console.error('SEO: не удалось сохранить итоги маршрутов'));
+    try {
+      const snapshots = await collectGrowth(env);
+      const [today,previous] = snapshots;
+      // Ночной cron запускается в 21:00 UTC, уже следующий день в Минске.
+      if (today && new Date(today.day).getUTCDay() === 1) {
+        const sent = 'growth:sent:'+today.day;
+        if (!await env.KV.get(sent) && await sendSeoReport(env,growthReport(today,previous,snapshots))) {
+          await env.KV.put(sent,'1',{expirationTtl:604800});
+        }
+      }
+    } catch { console.error('SEO: не удалось обновить отчёт'); }
     // Снимок итогов сохраняем ДО чистки архива: удалённые объявления
     // не должны «съедать» цифры месяца, который уже закрыт.
     try {

@@ -663,6 +663,7 @@ interface RouteEntry extends SeoRoute {
   /** живая статистика пары (для динамических маршрутов и подписей) */
   pair?: RoutePair;
   curated: boolean;
+  priority?: number;
 }
 
 interface RouteIndex {
@@ -747,8 +748,36 @@ async function routeIndex(env: Env, force = false): Promise<RouteIndex> {
     if (!bySlug.has(alt) && !aliasBySlug.has(alt)) aliasBySlug.set(alt, canonicalSlug);
   }
 
+  // Ограничиваем влияние поисковых данных: актуальные предложения важнее показов.
+  const boost = new Set(env.KV?.get ? await env.KV.get<string[]>('growth:boost','json').catch(() => null) : []);
+  for (const entry of bySlug.values()) {
+    const p = entry.pair;
+    if (!p?.active) continue;
+    const fresh = p.recent;
+    entry.priority = p.active + Math.min(10, fresh?.week ?? 0) +
+      Math.min(10, (fresh?.today ?? 0) + (fresh?.tomorrow ?? 0)) + (boost.has(entry.slug) ? 5 : 0);
+  }
   indexCache = { bySlug, byPair, aliasBySlug, cityBySlug, pairs, cities, at: Date.now() };
   return indexCache;
+}
+
+export async function growthRoutes(env: Env) {
+  const idx = await routeIndex(env);
+  const routes = [...idx.bySlug.values()];
+  const ranked = routes.filter(r => r.pair?.active)
+    .sort((a,b) => (b.priority ?? 0) - (a.priority ?? 0) || a.slug.localeCompare(b.slug));
+  const names = new Map<string,string>();
+  const duplicates: string[] = [];
+  for (const city of idx.cities) {
+    const key = cityAliasSlug(citySlug(city.city)) ?? citySlug(city.city);
+    const prev = names.get(key);
+    if (prev && prev !== city.city) duplicates.push(prev + ' / ' + city.city);
+    names.set(key,city.city);
+  }
+  for (const p of idx.pairs) {
+    if (!idx.byPair.has(pairKey(p.fromCity,p.toCity))) duplicates.push(p.fromCity+' → '+p.toCity);
+  }
+  return { ranked, duplicates, empty: routes.filter(r => !r.pair?.active).map(r => r.slug) };
 }
 
 /** Маршрут по слагу: витрина или живая пара из базы. */
@@ -986,8 +1015,8 @@ export async function buildRoutePage(env: Env, slug: string, origin: string): Pr
 
   // «Смотрите также»: соседние направления из базы (а не только витрина)
   const neighbours = [...idx.bySlug.values()]
-    .filter((x) => x.slug !== r.slug && (x.from === r.from || x.to === r.to || x.from === r.to || x.to === r.from))
-    .sort((a, b) => (b.pair?.active ?? 0) - (a.pair?.active ?? 0))
+    .filter((x) => x.pair?.active && x.slug !== r.slug && (x.from === r.from || x.to === r.to || x.from === r.to || x.to === r.from))
+    .sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0))
     .slice(0, 10);
 
   // «Открыть на доске» — фильтрованный URL главной, он noindex (дубль
@@ -995,6 +1024,7 @@ export async function buildRoutePage(env: Env, slug: string, origin: string): Pr
   // пустошь: Google держал 590 таких URL в отчёте «индексирование запрещено»
   // (GSC от 16.11), а крауловый бюджет нужен маршрутам и городам.
   const boardUrl = `/?from=${encodeURIComponent(r.from)}&to=${encodeURIComponent(r.to)}`;
+  const recent = r.pair?.recent;
   const statsLine = [
     r.pair ? `${r.pair.active} ${plural(r.pair.active, 'заявка', 'заявки', 'заявок')} на доске` : null,
     reverseRoute && idx.bySlug.get(reverseRoute)?.pair?.active
@@ -1061,6 +1091,11 @@ export async function buildRoutePage(env: Env, slug: string, origin: string): Pr
     <p class="route-cities">${countryFrom ?? ''}${countryTo && countryFrom !== countryTo ? ' ↔ ' + countryTo : ''}${statsLine ? ' · ' + statsLine : ''}</p>
 
     <p class="lead">${main.length ? introText(r, seed) : 'Сейчас прямых заявок нет. Можно оставить просьбу или проверить обратное и соседние направления.'}</p>
+    ${recent ? `<section class="route-facts">
+      <h2 class="rule-head">Прямые рейсы и заявки</h2>
+      <p>Предложений водителей с выездом сегодня — <strong>${recent.today}</strong>, завтра — <strong>${recent.tomorrow}</strong>. Даты по Минску.</p>
+      <p>Публикаций за последние 7 дней — ${recent.week} объявлений, за 30 дней — ${recent.month}. Учитываем только объявления с указанными городами отправления и назначения.${recent.partial ? ' История за 30 дней пока неполная.' : ''}</p>
+    </section>` : ''}
     ${main.length ? `<p>Среди показанных объявлений по направлению ${escapeHtml(r.from)} → ${escapeHtml(r.to)} предложений водителей — ${main.filter(l => l.type === 'offer').length}, просьб передать — ${main.filter(l => l.type === 'request').length}.</p>` : ''}
     <p><a href="${boardUrl}&amp;type=offer&amp;ride=1" rel="nofollow">Искать водителя и получать новые предложения сразу</a></p>
     ${canSubscribe && env.BOT_USERNAME ? `<p><a class="subscribe-link" href="https://t.me/${escapeHtml(env.BOT_USERNAME)}?start=watch" target="_blank" rel="noopener">Получать новые заявки в Telegram по понедельникам</a>. Отправьте боту команду <code>/watch ${escapeHtml(r.from)} ${escapeHtml(r.to)}</code>.</p>` : ''}
@@ -1472,6 +1507,7 @@ export async function buildRoutesSitemap(env: Env, origin: string): Promise<stri
     entries.push(urlEntry(`${origin}/country/${page.slug}`, { changefreq: 'daily', priority: '0.8' }));
   }
   for (const r of idx.bySlug.values()) {
+    if (!r.pair?.active && idx.pairs.length) continue;
     entries.push(urlEntry(`${origin}/r/${r.slug}`, {
       lastmod: r.pair?.lastmod || undefined,
       changefreq: 'daily',

@@ -644,6 +644,7 @@ describe('каноник фильтрованной главной', () => {
 
   it('фильтр без пары (тип, дата): canonical на главную', async () => {
     const html = (await buildHomePage(envWithAssets(), ORIGIN, new URL(`${ORIGIN}/?type=offer&date=2030-05-20`))).html;
+    expect(html).not.toContain('Сейчас на доске: <a href="/r/varshava-minsk"');
     expect(html).toContain(`rel="canonical" href="${ORIGIN}/"`);
     expect(html).toContain('name="robots" content="noindex, follow"');
   });
@@ -651,11 +652,13 @@ describe('каноник фильтрованной главной', () => {
   it('пара без страницы маршрута: canonical на главную', async () => {
     db.pairs = [];
     const html = (await buildHomePage(envWithAssets(), ORIGIN, new URL(`${ORIGIN}/?from=Париж&to=Лиссабон`))).html;
+    expect(html).not.toContain('Сейчас на доске: <a href="/r/varshava-minsk"');
     expect(html).toContain(`rel="canonical" href="${ORIGIN}/"`);
   });
 
   it('главная без фильтров: canonical на саму себя', async () => {
     const html = (await buildHomePage(envWithAssets(), ORIGIN, new URL(`${ORIGIN}/`))).html;
+    expect(html).toContain('Сейчас на доске: <a href="/r/varshava-minsk"');
     expect(html).toContain(`rel="canonical" href="${ORIGIN}/"`);
     expect(html).not.toContain('name="robots"');
   });
@@ -753,4 +756,15 @@ it('сегодня и завтра отбирают только предлож�
     expect(tomorrow).toContain('date=2030-05-21&amp;ride=1');
     expect(tomorrow).toContain(ORIGIN+'/zavtra');
   } finally { vi.useRealTimers(); }
+});
+
+import { growthRoutes } from '../src/seo-routes';
+it('свежие маршруты на главной, статистика и контроль пустой витрины', async () => {
+  Object.assign(db.pairs[1]!,{recent:{week:12,month:18,today:2,tomorrow:1}});
+  expect((await growthRoutes(env)).ranked[0]?.slug).toBe('grodno-varshava');
+  const page = await buildRoutePage(env,'grodno-varshava',ORIGIN);
+  expect(page).toContain('сегодня — <strong>2</strong>');
+  expect(page).toContain('за 30 дней — 18');
+  expect((await growthRoutes(env)).empty).toContain('varshava-lvov');
+  expect(await buildRoutesSitemap(env,ORIGIN)).not.toContain('/r/varshava-lvov');
 });
