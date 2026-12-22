@@ -94,12 +94,15 @@ export async function finishGoogle(env:Env, query:URLSearchParams, verifier:stri
 async function exchange(env:Env,query:URLSearchParams,verifier:string) {
   const code = query.get('code');
   if (!code || query.has('error')) return 'cancelled';
+  // workerd поддерживает только manual и follow. Не передаём секреты по
+  // перенаправлениям: response.ok ниже отсекает все 3xx.
   const response = await fetch('https://oauth2.googleapis.com/token',{
-    method:'POST',redirect:'error',signal:AbortSignal.timeout(10000),
+    method:'POST',redirect:'manual',signal:AbortSignal.timeout(10000),
     headers:{'Content-Type':'application/x-www-form-urlencoded'},
     body:new URLSearchParams({client_id:env.GSC_CLIENT_ID!.trim(),client_secret:env.GSC_CLIENT_SECRET!.trim(),
       grant_type:'authorization_code',code,code_verifier:verifier,redirect_uri:CALLBACK}).toString(),
-  });
+  }).catch(()=>null);
+  if (!response) return 'tokenNetwork';
   if (!response.ok) {
     const error = await response.json<{error?:string}>().catch(()=>null);
     if (error?.error === 'invalid_client') return 'client';
@@ -109,8 +112,9 @@ async function exchange(env:Env,query:URLSearchParams,verifier:string) {
   const tokens = await response.json<{access_token?:string;refresh_token?:string}>();
   if (!tokens.access_token || !tokens.refresh_token) return 'refresh';
   const list = await fetch('https://searchconsole.googleapis.com/webmasters/v3/sites',{
-    headers:{Authorization:'Bearer '+tokens.access_token},redirect:'error',signal:AbortSignal.timeout(10000),
-  });
+    headers:{Authorization:'Bearer '+tokens.access_token},redirect:'manual',signal:AbortSignal.timeout(10000),
+  }).catch(()=>null);
+  if (!list) return 'sitesNetwork';
   if (!list.ok) {
     const details = await list.json<{error?:{details?:Array<{reason?:string}>}}>().catch(()=>null);
     const reason = details?.error?.details?.[0]?.reason;
@@ -123,9 +127,13 @@ async function exchange(env:Env,query:URLSearchParams,verifier:string) {
     ['SITE_OWNER','SITE_FULL_USER','SITE_RESTRICTED_USER','siteOwner','siteFullUser','siteRestrictedUser'].includes(e.permissionLevel)));
   if (!sites.length) return entries.some(e=>allowed.includes(e.siteUrl)) ? 'unverified' : 'missing';
   const property = sites.includes(env.GSC_PROPERTY || '') ? env.GSC_PROPERTY! : sites.length===1 ? sites[0]! : '';
-  const account:Account = {sites,property,encrypted:await seal(env,tokens.refresh_token),connectedAt:new Date().toISOString()};
-  await setSetting(env,CONNECTION,JSON.stringify(account));
-  await deleteSetting(env,'gsc:last');
+  const encrypted = await seal(env,tokens.refresh_token).catch(()=>null);
+  if (!encrypted) return 'encryption';
+  const account:Account = {sites,property,encrypted,connectedAt:new Date().toISOString()};
+  try {
+    await setSetting(env,CONNECTION,JSON.stringify(account));
+  } catch { return 'storage'; }
+  await deleteSetting(env,'gsc:last').catch(()=>undefined);
   return property ? 'connected' : 'choose';
 }
 
@@ -148,7 +156,7 @@ export async function disconnectGoogle(env:Env) {
   try {
     const token = await open(env,a.encrypted);
     return (await fetch('https://oauth2.googleapis.com/revoke',{
-      method:'POST',body:new URLSearchParams({token}),redirect:'error',signal:AbortSignal.timeout(8000),
+      method:'POST',body:new URLSearchParams({token}),redirect:'manual',signal:AbortSignal.timeout(8000),
     })).ok;
   } catch { return false; }
 }

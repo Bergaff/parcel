@@ -3440,6 +3440,10 @@ function serpPositionCell(last, prev) {
 
 let googleReturn = '';
 const gscMessages = {
+  tokenNetwork: 'Сервер не получил ответ от Google при обмене кода входа. Повторите подключение позже.',
+  sitesNetwork: 'Вход подтверждён, но получить список сайтов Search Console не удалось. Повторите подключение позже.',
+  encryption: 'Вход подтверждён, но сервер не смог зашифровать токен Google.',
+  storage: 'Вход подтверждён, но не удалось записать подключение в базу D1.',
   cookie: 'Браузер не вернул cookie входа. Откройте pop-utka.app в обычном браузере, разрешите cookie сайта и повторите вход в той же вкладке.',
   client: 'Google отклонил данные клиента. Проверьте, что GSC_CLIENT_ID и новый GSC_CLIENT_SECRET относятся к одному веб-клиенту.',
   grant: 'Google отклонил код входа. Начните заново и проверьте адрес возврата https://pop-utka.app/api/admin/google/callback.',

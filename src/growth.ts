@@ -28,7 +28,7 @@ export function opportunities(rows: Row[]) {
     .sort((a,b) => b.impressions-a.impressions).slice(0,8).map(r => r.keys[0]!.slice(0,100));
 }
 async function request<T>(url: string, init: RequestInit): Promise<T> {
-  const response = await fetch(url,{...init,signal:AbortSignal.timeout(9000),redirect:'error'});
+  const response = await fetch(url,{...init,signal:AbortSignal.timeout(9000),redirect:'manual'});
   if (!response.ok) throw new Error('HTTP '+response.status);
   return response.json<T>();
 }
