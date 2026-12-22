@@ -327,7 +327,7 @@ function makeFetch(calls: string[]) {
         return {
           body: {
             domain: 'pop-utka.app',
-            google:{configured:true,sites:[],property:''},
+            google:{configured:true,sites:[],property:'',attempt:{result:'disabled'}},
             ai: {
               runs: [
                 { id: 'w1', kind: 'wayback', label: 'wayback', pages: 3, urls: [], checkedAt: '2026-09-28T10:00:00Z' },
@@ -1231,6 +1231,7 @@ describe('админка', () => {
     await settle(80);
     // позиции: таблица с запросами, позиция и её движение (9 -> 7 = ▲2)
     expect(text('admin-count')).toContain('SEO-видимость');
+    expect(text('admin-list')).toContain('выключен Google Search Console API');
     expect(text('admin-list')).toContain('Подключить Google Search Console');
     const rows = Array.from(win.document.querySelectorAll('#admin-list .stats-table tbody tr'));
     expect(rows.length).toBe(2);

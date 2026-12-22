@@ -391,6 +391,7 @@ async function route() {
     const result = new URLSearchParams(location.search).get('gsc');
     if (result && Object.hasOwn(gscMessages,result)) {
       history.replaceState(null,'','/admin');
+      googleReturn = result;
       toast(gscMessages[result]);
       const initiated = sessionStorage.getItem('gsc:connecting');
       sessionStorage.removeItem('gsc:connecting');
@@ -3437,7 +3438,14 @@ function serpPositionCell(last, prev) {
   return el('span', { class: 'mono' }, parts);
 }
 
+let googleReturn = '';
 const gscMessages = {
+  cookie: 'Браузер не вернул cookie входа. Откройте pop-utka.app в обычном браузере, разрешите cookie сайта и повторите вход в той же вкладке.',
+  client: 'Google отклонил данные клиента. Проверьте, что GSC_CLIENT_ID и новый GSC_CLIENT_SECRET относятся к одному веб-клиенту.',
+  grant: 'Google отклонил код входа. Начните заново и проверьте адрес возврата https://pop-utka.app/api/admin/google/callback.',
+  disabled: 'В проекте OAuth-клиента выключен Google Search Console API. Включите его в Google Cloud, подождите несколько минут и повторите вход.',
+  scope: 'Google не предоставил разрешение на чтение Search Console. Повторите вход с разрешением на просмотр статистики.',
+  unverified: 'Ресурс найден, но аккаунт не имеет подтверждённого доступа. Проверьте права в Search Console.',
   connected: 'Google подключён. Загружаю статистику…',
   choose: 'Выберите ресурс для синхронизации.',
   expired: 'Ссылка устарела. Начните подключение заново в этом браузере.',
@@ -3462,6 +3470,7 @@ async function googleAction(action, property) {
       location.assign(data.url);
       return;
     }
+    googleReturn = '';
     if (action === 'select') return adminSeoCheck('/api/admin/seo/growth');
     toast(data.revoked ? 'Google отключён.' : 'Синхронизация остановлена. Проверьте доступ приложения в аккаунте Google.');
     await renderAdminSeo();
@@ -3475,6 +3484,12 @@ function googleCard(g) {
     el('p',{text:!g.configured ? 'В Cloudflare нужны GSC_CLIENT_ID и GSC_CLIENT_SECRET.' :
       g.property ? 'Ресурс: '+g.property : connected ? 'Выберите ресурс Попутки' : 'Google не подключён. Запросим доступ только для чтения.'}),
   ]);
+  if (g.pending && !googleReturn) card.append(el('p',{role:'status',text:'Ожидаем возврата из Google. Если окно закрылось, повторите вход в этой вкладке.'}));
+  const result = googleReturn || (!g.pending && g.attempt?.result);
+  if (result && Object.hasOwn(gscMessages,result) && result !== 'connected' && result !== 'choose') {
+    card.append(el('p',{role:'alert',class:'admin-err',text:gscMessages[result]}));
+  }
+  if (g.property && g.last?.property !== g.property) card.append(el('p',{role:'status',text:'Ресурс выбран. Если первая сводка ещё не появилась, нажмите «Обновить сводку».'}));
   if (g.last && g.last.property === g.property) card.append(el('p',{text:'Последняя успешная синхронизация: '+new Date(g.last.at).toLocaleString('ru-RU')}));
   if (g.configured) {
     for (const site of g.sites) {

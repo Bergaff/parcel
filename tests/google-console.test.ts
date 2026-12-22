@@ -60,7 +60,7 @@ it('одноразовый возврат, только свой сайт, ши�
     return Response.json({siteEntry:['sc-domain:other.net','https://pop-utka.app/'].map(siteUrl=>({siteUrl,permissionLevel:'siteOwner'}))});
   });
   vi.stubGlobal('fetch',mock);
-  expect((await call(path)).headers.get('location')).toBe('/admin?gsc=expired');
+  expect((await call(path)).headers.get('location')).toBe('/admin?gsc=cookie');
   expect((await call(path+'X',{headers})).headers.get('location')).toBe('/admin?gsc=expired');
   expect(mock).not.toHaveBeenCalled();
   const result=await call(path,{headers});
@@ -87,4 +87,28 @@ it('два ресурса требуют выбора и отмена повто
   const next=await start();
   expect((await call(next.path+'&error=access_denied',{headers:next.headers})).headers.get('location')).toBe('/admin?gsc=cancelled');
   expect((await googleCredentials(env))?.property).toBe('sc-domain:pop-utka.app');
+});
+it.each(['SITE_OWNER','SITE_FULL_USER','SITE_RESTRICTED_USER'])('роль Google %s подключает домен',async permissionLevel=>{
+  const {env,call,start}=setup();
+  const {path,headers}=await start();
+  vi.stubGlobal('fetch',async(url:string,init:RequestInit)=>{
+    if(url.endsWith('/token')) {
+      expect(new Headers(init.headers).get('Content-Type')).toBe('application/x-www-form-urlencoded');
+      return Response.json({refresh_token:'new-refresh',access_token:'access'});
+    }
+    expect(url).toBe('https://searchconsole.googleapis.com/webmasters/v3/sites');
+    return Response.json({siteEntry:[{siteUrl:'sc-domain:pop-utka.app',permissionLevel}]});
+  });
+  expect((await call(path,{headers})).headers.get('location')).toBe('/admin?gsc=connected');
+  expect(await googleStatus(env)).toMatchObject({pending:false,property:'sc-domain:pop-utka.app',attempt:{result:'connected'}});
+});
+it('после отказа Google причина видна при повторном открытии вкладки, секреты не сохраняются',async()=>{
+  const {env,call,start,values}=setup();
+  const {path,headers}=await start();
+  vi.stubGlobal('fetch',async(url:string)=>url.endsWith('/token')?
+    Response.json({refresh_token:'private-refresh',access_token:'private-access'}):
+    Response.json({error:{details:[{reason:'SERVICE_DISABLED'}],message:'private-data'}},{status:403}));
+  expect((await call(path,{headers})).headers.get('location')).toBe('/admin?gsc=disabled');
+  expect(await googleStatus(env)).toMatchObject({attempt:{result:'disabled'},pending:false});
+  expect(JSON.stringify([...values.values()])).not.toContain('private');
 });

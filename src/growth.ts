@@ -49,11 +49,12 @@ async function google(env: Env, windows: ReturnType<typeof periods>, inspect: st
   if (!account) return 'нужен доступ Search Console';
   const {token:refresh_token,property:siteUrl} = account;
   const {access_token} = await request<{access_token:string}>('https://oauth2.googleapis.com/token',{
-    method:'POST', body:new URLSearchParams({client_id,client_secret,refresh_token,grant_type:'refresh_token'}),
+    method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'},
+    body:new URLSearchParams({client_id:client_id.trim(),client_secret:client_secret.trim(),refresh_token,grant_type:'refresh_token'}).toString(),
   });
   const headers = {Authorization:'Bearer '+access_token,'Content-Type':'application/json'};
   const query = async (window:Window,dimensions:string[]) => {
-    const data = await request<{rows?: Row[]}>('https://www.googleapis.com/webmasters/v3/sites/'+encodeURIComponent(siteUrl)+'/searchAnalytics/query',{
+    const data = await request<{rows?: Row[]}>('https://searchconsole.googleapis.com/webmasters/v3/sites/'+encodeURIComponent(siteUrl)+'/searchAnalytics/query',{
       method:'POST',headers,body:JSON.stringify({...window,dimensions,type:'web',rowLimit:1000,dataState:'final'}),
     });
     return data.rows ?? [];
