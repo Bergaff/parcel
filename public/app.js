@@ -3508,7 +3508,7 @@ function googleCard(g) {
 
 async function renderAdminSeo() {
   const listEl = $('#admin-list');
-  $('#admin-count').textContent = 'SEO-видимость: позиции в поиске и присутствие сайта в открытых корпусах ИИ.';
+  $('#admin-count').textContent = 'SEO-видимость · поиск, индексация и веб-архивы';
   if (seoBusy) return;
   listEl.replaceChildren(el('p', { class: 'empty-note', text: 'загружаю…' }));
   let data;
@@ -3561,6 +3561,7 @@ async function renderAdminSeo() {
     el('p', {class:'empty-note',text:'Ежедневно, с задержкой данных в 4 дня. История за 90 запусков. Изменения трафика сами по себе не доказывают эффект обновления.'}),
     el('button', {class:'btn btn-line', text:'Обновить сводку', onclick:()=>adminSeoCheck('/api/admin/seo/growth')}),
   ]);
+  if (snapshots[0]?.analytics) card.append(googleTrends(snapshots[0].analytics));
   if (!snapshots.length) card.append(el('p',{text:'Пока нет сводок. Запустите первую проверку.'}));
   for (const [i,s] of snapshots.entries()) {
     const row = el('details',{},[
@@ -3585,12 +3586,6 @@ async function renderAdminSeo() {
       data.serp.lastCheckAt ? ` · последняя проверка: ${ago(data.serp.lastCheckAt)}` : ' · ещё не проверяли',
       ' · движки: Google (Беларусь, ru) и Яндекс (Минск)',
     ]),
-    data.serp.keyMissing
-      ? el('p', { class: 'dup-warn dup-similar' }, [
-          el('b', { text: 'Нет ключа SerpApi. ' }),
-          'Зарегистрируйтесь на serpapi.com (бесплатно, 100 поисков/мес), скопируйте ключ в секрет SERPAPI_KEY воркера — и проверки заработают. Расход: 20 запросов в неделю ≈ 85 из 100.',
-        ])
-      : null,
     el('button', {
       class: 'btn btn-ink btn-sm',
       type: 'button',
@@ -3598,9 +3593,9 @@ async function renderAdminSeo() {
       onclick: () => adminSeoCheck('/api/admin/seo/serp-check'),
     }),
   ]);
-  listEl.append(posCard);
+  if (!data.serp.keyMissing) listEl.append(posCard);
 
-  if (serpRows.length > 0) {
+  if (!data.serp.keyMissing && serpRows.length > 0) {
     posCard.append(el('table', { class: 'stats-table stats-table-wide' }, [
       el('thead', {}, [el('tr', {}, [
         el('th', { text: 'запрос' }),
@@ -3617,11 +3612,11 @@ async function renderAdminSeo() {
 
   /* --- присутствие в корпусах ИИ --- */
   const runs = (data.ai && data.ai.runs) || [];
-  const ccRuns = runs.filter((r) => r.kind === 'commoncrawl');
+  const ccRuns = runs.filter((r,i) => r.kind === 'commoncrawl' && runs.findIndex(x=>x.label===r.label)===i);
   const wayback = runs.find((r) => r.kind === 'wayback');
   const aiCard = el('section', { class: 'admin-card' }, [
-    el('h3', { text: 'Присутствие в корпусах ИИ' }),
-    el('p', { class: 'empty-note', text: 'Common Crawl — краулер, на котором учатся языковые модели: сколько страниц сайта он видит. Wayback Machine — веб-архив. Оба — бесплатно и без ключей.' }),
+    el('h3', { text: 'Common Crawl и Wayback Machine' }),
+    el('p', { class: 'empty-note', text: 'Проверяем до 500 записей каждого архива. Наличие страниц в архиве не подтверждает их использование для обучения ИИ.' }),
     el('button', {
       class: 'btn btn-line btn-sm',
       type: 'button',
@@ -3631,7 +3626,8 @@ async function renderAdminSeo() {
   ]);
   listEl.append(aiCard);
 
-  if (runs.length === 0) {
+  if (data.ai?.warning) aiCard.append(el('p',{text:data.ai.warning}));
+  if (runs.length === 0 && !data.ai?.warning) {
     aiCard.append(el('p', { class: 'empty-note', text: 'Проверок ещё не было — нажмите «проверить сейчас». Cron тоже меряет сам раз в неделю.' }));
     return;
   }
@@ -3659,6 +3655,45 @@ async function renderAdminSeo() {
 }
 
 /** Кнопка «проверить»: ждём ответ (SerpApi может думать около минуты). */
+function googleTrends(stats) {
+  const box = el('section',{class:'admin-card'},[el('h3',{text:'Google · динамика поиска'})]);
+  if (stats.daily?.length) {
+    const days = new Map(stats.daily.map(r=>[r.keys[0],r]));
+    const plot = el('div');
+    function show(n) {
+      const dates = Array.from({length:n},(_,i)=>new Date(Date.parse(stats.end)-(n-1-i)*86400000).toISOString().slice(0,10));
+      plot.replaceChildren(el('p',{text:dates[0]+' — '+stats.end+' · серым отмечены дни без данных'}));
+      for (const [field,label] of [['impressions','Показы'],['clicks','Клики']]) {
+        const values = dates.map(date=>days.get(date)?.[field]);
+        const max = Math.max(1,...values.map(x=>x||0));
+        const bars = el('div',{style:'display:flex;height:70px;gap:1px;align-items:end'});
+        values.forEach((v,i)=>{
+          const title = dates[i]+' · '+(v ?? 'нет данных');
+          bars.append(el('span',{title,'aria-label':title,style:'flex:1;background:currentColor;opacity:'+(v==null?'.15':'.85')+';height:'+(v==null?100:Math.max(2,100*v/max))+'%'}));
+        });
+        plot.append(el('p',{text:label+' · '+values.reduce((a,b)=>a+(b||0),0)}),bars);
+      }
+    }
+    for (const n of [7,28,90]) box.append(el('button',{class:'btn btn-line btn-sm',text:n+' дней',onclick:()=>show(n)}));
+    box.append(plot);
+    show(28);
+  } else box.append(el('p',{text:'Нет дневной статистики.'}));
+  box.append(el('h3',{text:'Запросы Google · 28 дней'}));
+  if (stats.terms?.length) {
+    box.append(el('div',{style:'overflow:auto'},[el('table',{class:'stats-table'},[
+      el('thead',{},[el('tr',{},['Запрос','Показы','Клики','CTR','Ср. позиция'].map(text=>el('th',{text})))]),
+      el('tbody',{},stats.terms.map(r=>el('tr',{},[r.keys[0],r.impressions,r.clicks,r.impressions?(100*r.clicks/r.impressions).toFixed(1)+'%':'—',r.position.toFixed(1)].map(text=>el('td',{text}))))),
+    ])]));
+  } else box.append(el('p',{text:stats.terms?'Google не раскрыл запросы за период.':'Запросы временно недоступны.'}));
+  box.append(el('h3',{text:'Какие заголовки проверить'}));
+  for (const r of stats.suggestions || []) {
+    box.append(el('p',{},[el('a',{href:r.keys[1],text:r.keys[1].replace('https://pop-utka.app','')}),
+      ' · '+r.impressions+' показов, '+r.clicks+' кликов, позиция '+r.position.toFixed(1)+'. Проверьте, отражает ли заголовок запрос «'+r.keys[0]+'».']));
+  }
+  if (!stats.suggestions?.length) box.append(el('p',{text:stats.suggestions?'Нет маршрутов с позицией 8–30, минимум 10 показами и CTR ниже 5%.':'Данные о маршрутах временно недоступны.'}));
+  return box;
+}
+
 async function adminSeoCheck(path) {
   if (seoBusy) return;
   seoBusy = true;
@@ -3671,7 +3706,7 @@ async function adminSeoCheck(path) {
     } else {
       const s = data.summary;
       toast(s?.growth ? (s.googleError || `Проверено направлений: ${s.checked}.`) : s && s.cc
-        ? `Готово: Common Crawl ${s.cc.map((x) => x.pages).join('/')} стр., Wayback ${s.wayback.pages} стр.`
+        ? (s.warnings?.length ? 'Проверка завершена с предупреждениями. Подробности в разделе архивов.' : `Готово: Common Crawl ${s.cc.map(x=>x.pages).join('/')} стр., Wayback ${s.wayback?.pages} стр.`)
         : `Готово: проверено ${s.checked}, в топ-20 — ${s.found}.`);
     }
   } catch {

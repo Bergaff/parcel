@@ -50,7 +50,7 @@ it('Google и Яндекс, падение, инспекция и приорит
   const log=await collectGrowth(env);
   const report=growthReport(log[0]!);
   expect(report).toContain('50 → 10');
-  expect(report).toContain('⚠');
+  expect(report).not.toContain('⚠');
   expect(report).toContain('OK');
   expect(report).toContain('доставка');
   expect(report).toContain('0 → 33');

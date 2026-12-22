@@ -12,7 +12,7 @@
  * они тестируются юнитами без сети.
  */
 import type { Env } from './types';
-import { listSerpQueries, saveAiRun, saveSerpChecks } from './store';
+import { getSetting, setSetting, listSerpQueries, saveAiRun, saveSerpChecks } from './store';
 
 /** Домен сайта из SITE_URL: 'https://pop-utka.app/' → 'pop-utka.app'. */
 export function siteDomain(siteUrl: string | null | undefined): string {
@@ -92,9 +92,10 @@ export async function fetchCcPresence(
   const url = `https://index.commoncrawl.org/${collection}-index`
     + `?url=${encodeURIComponent(`${domain}/*`)}&output=json&filter=status:200&limit=500`;
   const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
-  if (res.status === 404) return { collection, captures: 0, pages: 0, urls: [] };
+  if (res.status === 404 && /no captures found/i.test(await res.clone().text())) return { collection, captures: 0, pages: 0, urls: [] };
   if (!res.ok) throw new Error(`CC ${collection} HTTP ${res.status}`);
   const { captures, urls } = parseCcIndex(await res.text());
+  if (!urls.length) throw new Error('Пустой ответ индекса');
   return { collection, captures, pages: urls.length, urls };
 }
 
@@ -183,7 +184,8 @@ export function serpApiUrl(engine: string, query: string, apiKey: string): strin
 export interface AiCheckSummary {
   domain: string;
   cc: Array<{ label: string; pages: number; urls: string[] }>;
-  wayback: { pages: number; urls: string[]; lastSnapshot: string | null };
+  wayback: WaybackPresence | null;
+  warnings: string[];
 }
 
 /** Замерить присутствие в корпусах и записать в ai_runs. */
@@ -194,17 +196,47 @@ export async function runAiVisibilityCheck(
   const domain = siteDomain(env.SITE_URL);
   if (!domain) throw new Error('SITE_URL не задан — домен для проверки неизвестен');
   const want = Math.max(1, Math.min(6, opts.collections ?? 3));
-  const colls = await fetchCcCollections();
-  const picked = colls.slice(0, want).map((c) => c.id);
+  const warnings: string[] = [];
   const cc: AiCheckSummary['cc'] = [];
-  for (const id of picked) {
-    const p = await fetchCcPresence(id, domain);
-    cc.push({ label: id, pages: p.pages, urls: p.urls });
-    await saveAiRun(env, { kind: 'commoncrawl', label: id, pages: p.pages, urls: p.urls });
+  const status = (e: unknown) => e instanceof Error ? e.message.match(/HTTP \d{3}/)?.[0] || 'нет ответа' : 'нет ответа';
+  async function crawl() {
+    const valid = (ids: string[]) => ids.filter(id => /^CC-MAIN-\d{4}-\d{2}$/.test(id)).slice(0,6);
+    let ids: string[];
+    try {
+      ids = valid((await fetchCcCollections(8000)).map(c=>c.id));
+      if (!ids.length) throw new Error();
+      await setSetting(env,'cc:collections',ids.join(',')).catch(()=>{});
+    } catch (e) {
+      const saved = await getSetting(env,'cc:collections').catch(()=>null);
+      ids = valid((saved || '').split(','));
+      if (!ids.length) ids = [51,47,43,39,34,30].map(n=>'CC-MAIN-2026-'+n);
+      warnings.push('Common Crawl не обновил список ('+status(e)+'). Использован резервный список коллекций.');
+    }
+    for (const id of ids.slice(0,want)) {
+      try {
+        const p = await fetchCcPresence(id,domain,10000);
+        const row = {label:id,pages:p.pages,urls:p.urls};
+        await saveAiRun(env,{kind:'commoncrawl',...row});
+        cc.push(row);
+      } catch (e) {
+        warnings.push(id+' недоступна ('+status(e)+').');
+        if (/HTTP (429|5\d\d)/.test(status(e))) break;
+      }
+    }
   }
-  const wayback = await fetchWaybackPresence(domain);
-  await saveAiRun(env, { kind: 'wayback', label: 'wayback', pages: wayback.pages, urls: wayback.urls });
-  return { domain, cc, wayback };
+  async function archive() {
+    try {
+      const result = await fetchWaybackPresence(domain);
+      await saveAiRun(env,{kind:'wayback',label:'wayback',pages:result.pages,urls:result.urls});
+      return result;
+    } catch (e) {
+      warnings.push('Wayback Machine недоступна ('+status(e)+').');
+      return null;
+    }
+  }
+  const [wayback] = await Promise.all([archive(),crawl()]);
+  await setSetting(env,'ai:warnings',warnings.join(' ')).catch(()=>{});
+  return { domain, cc, wayback, warnings };
 }
 
 export interface SerpCheckSummary {

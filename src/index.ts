@@ -23,7 +23,7 @@ import { getIp, rateLimit, sanitizeCity, sanitizeText, escapeHtml, hasContactHin
 import { groupDuplicates } from './dedupe';
 import { contactKeyOf, filterHiddenPairs, formatMatchDigest, listingSnapshot, loadHiddenContacts, pairListings, setHiddenContacts } from './match';
 import { cleanRides } from './ride';
-import { buildDayPage } from './seo-routes';
+import { growthRoutes, buildDayPage } from './seo-routes';
 import { forumReachStats, handleTelegramUpdate, notifyAdmins, notifyAdminsConflict, notifyAdminsDigest, notifyAdminsHiddenRequest, notifyAdminsReport, notifyListingPublished, sendRouteDigests } from './telegram';
 import { renderOgImage, renderRouteOg } from './og';
 import { cacheableStatus, edgeCache, edgeCacheControl, edgeCacheKey, edgeCacheTtl } from './edge-cache';
@@ -214,6 +214,28 @@ app.use('*', async (c, next) => {
     cache.put(key, new Response(body, { status: res.status, headers }))
       .catch((e) => console.error('edge cache put failed', e))
   );
+});
+
+// Меняем ссылки до записи страницы в edge-кэш. При сбое оставляем исходный HTML.
+app.use('*', async (c,next)=>{
+  await next();
+  if (typeof HTMLRewriter === 'undefined' || c.req.method !== 'GET' || c.res.status !== 200 ||
+      !c.res.headers.get('content-type')?.includes('text/html') || c.req.path.startsWith('/mediakit')) return;
+  try {
+    const {ranked} = await growthRoutes(c.env);
+    if (!ranked.length) return;
+    c.res = new HTMLRewriter().on('nav.foot-routes[aria-label="Популярные маршруты"]',{
+      element(nav) {
+        nav.setInnerContent('<b>Популярные маршруты:</b> ',{html:true});
+        for (const r of ranked.slice(0,12)) {
+          nav.append('<a href="/r/'+encodeURIComponent(r.slug)+'">',{html:true});
+          nav.append(r.from+' → '+r.to);
+          nav.append('</a> ',{html:true});
+        }
+        nav.append('<a href="/routes">все маршруты →</a>',{html:true});
+      },
+    }).transform(c.res);
+  } catch { /* статические ссылки доступны без базы */ }
 });
 
 /* ---------------------------- Meta ---------------------------- */
@@ -1138,6 +1160,7 @@ app.get('/api/admin/seo', async (c) => {
     section('Сводки SEO', async () => {
       const log = await growthHistory(c.env);
       return log.map((s,i) => ({
+        analytics:i===0 && typeof s.google==='object' ? {end:s.period.endDate,daily:s.google.daily,terms:s.google.terms,suggestions:s.google.suggestions}:undefined,
         day:s.day, report:growthReport(s,log[i+1],log),top:s.top, empty:s.empty,duplicates:s.duplicates,
       }));
     }, []),
@@ -1156,7 +1179,7 @@ app.get('/api/admin/seo', async (c) => {
   return c.json({
     google, growth, warnings,
     domain: siteDomain(c.env.SITE_URL),
-    ai: { runs: aiRuns },
+    ai: { runs: aiRuns, warning: await getSetting(c.env,'ai:warnings').catch(()=>null) },
     serp: {
       keyMissing: !c.env.SERPAPI_KEY,
       queries: serpQueries,
@@ -1978,7 +2001,7 @@ const worker = {
         const sum = await runAiVisibilityCheck(env, { collections: 4 });
         console.log('ai visibility:', JSON.stringify({
           cc: sum.cc.map((x) => ({ label: x.label, pages: x.pages })),
-          wayback: sum.wayback.pages,
+          wayback: sum.wayback?.pages, warnings: sum.warnings,
         }));
       }
     } catch (e) {

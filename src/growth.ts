@@ -8,7 +8,7 @@ import { SITE_VERSION } from './version';
 type Metric = { clicks: number; impressions: number; position: number };
 type Row = Metric & { keys: string[] };
 type Window = { startDate: string; endDate: string };
-type Search = { current: Metric; previous: Metric; queries: string[]; pages: string[]; inspection?: string; routes?: Record<string,Metric> };
+type Search = { daily?: Row[]; terms?: Row[]; suggestions?: Row[]; current: Metric; previous: Metric; queries: string[]; pages: string[]; inspection?: string; routes?: Record<string,Metric> };
 type Point = { date: string; value: number };
 type Indicators = { TOTAL_SHOWS?: Point[]; TOTAL_CLICKS?: Point[]; AVG_SHOW_POSITION?: Point[] };
 type Snapshot = {
@@ -60,6 +60,17 @@ async function google(env: Env, windows: ReturnType<typeof periods>, inspect: st
     return data.rows ?? [];
   };
   const [a,b,q,p] = await Promise.all([query(windows[0],[]),query(windows[1],[]),query(windows[0],['query']),query(windows[0],['page'])]);
+  const ending = windows[0].endDate;
+  const span = (days:number) => ({endDate:ending,startDate:new Date(Date.parse(ending)-(days-1)*86400000).toISOString().slice(0,10)});
+  const [daily,terms,pairs] = await Promise.all([
+    query(span(90),['date']).catch(()=>undefined),
+    query(span(28),['query']).catch(()=>undefined),
+    query(span(28),['query','page']).catch(()=>undefined),
+  ]);
+  const byShows = (a:Row,b:Row)=>b.impressions-a.impressions;
+  const suggestions = pairs?.filter(r=>r.keys[1]?.startsWith('https://pop-utka.app/r/') &&
+    r.impressions>=10 && r.position>=8 && r.position<=30 && r.clicks/r.impressions<.05)
+    .sort(byShows).slice(0,8);
   const pages = opportunities(p.map(r => ({...r,keys:[new URL(r.keys[0]!).pathname]})));
   const routes:Record<string,Metric> = {};
   for (const row of p) {
@@ -71,7 +82,7 @@ async function google(env: Env, windows: ReturnType<typeof periods>, inspect: st
       body:JSON.stringify({siteUrl,inspectionUrl:new URL(inspect,env.SITE_URL || 'https://pop-utka.app').href,languageCode:'ru-RU'})})
     .then(d => d.inspectionResult.indexStatusResult?.coverageState || 'нет сведений').catch(() => 'ошибка проверки URL');
   if (env.DB) await setSetting(env,'gsc:last',JSON.stringify({at:new Date().toISOString(),property:siteUrl}));
-  return {current:a[0] ?? zero,previous:b[0] ?? zero,queries:opportunities(q),pages,routes,inspection:inspect+' — '+inspection};
+  return {daily,terms:terms?.sort(byShows).slice(0,30),suggestions,current:a[0] ?? zero,previous:b[0] ?? zero,queries:opportunities(q),pages,routes,inspection:inspect+' — '+inspection};
 }
 
 export function yaTotal(data: Indicators, window:Window):Metric {
@@ -114,16 +125,20 @@ export async function collectGrowth(env: Env) {
   const [audit,history] = await Promise.all([growthRoutes(env),growthHistory(env)]);
   if (!audit.ranked.length) throw new Error('Нет данных маршрутов');
   const top = audit.ranked.slice(0,6).map(r=>r.slug);
-  const urls = ['/',...top.map(s=>'/r/'+s)];
+  // После главной идём по стабильному списку адресов, независимо от рейтинга.
+  const urls = ['/',...audit.ranked.map(r=>'/r/'+r.slug).sort()];
+  const last = history.find(h=>h.day!==day && typeof h.google==='object' && h.google.inspection)?.google;
+  const previousUrl = typeof last==='object' ? last.inspection?.split(' — ')[0] : undefined;
+  const nextUrl = urls.find(url=>!previousUrl || url>previousUrl) ?? '/';
   const [g,y] = await Promise.all([
-    google(env,windows,urls[Math.floor(Date.parse(day)/86400000)%urls.length]!).catch(googleFailure),
+    google(env,windows,nextUrl).catch(googleFailure),
     yandex(env,windows).catch(failure),
   ]);
-  const boost = typeof g === 'string' ? [] : audit.ranked.filter(r=>g.pages.includes('/r/'+r.slug)).map(r=>r.slug);
+  const boost = typeof g === 'string' ? [] : audit.ranked.filter(r=>g.pages.includes('/r/'+r.slug) || g.suggestions?.some(x=>x.keys[1]==='https://pop-utka.app/r/'+r.slug)).map(r=>r.slug);
   if (typeof g !== 'string') await env.KV.put('growth:boost',JSON.stringify(boost),{expirationTtl:172800});
   if (typeof g !== 'string' && g.routes) {
     // Храним только данные по ссылкам, для которых оцениваем изменение.
-    const tracked = new Set([...top,...history.slice(0,12).flatMap(s=>s.top)]);
+    const tracked = new Set([...audit.ranked.slice(0,100).map(r=>r.slug),...top,...history.slice(0,32).flatMap(s=>s.top)]);
     g.routes = Object.fromEntries(Object.entries(g.routes).filter(([slug])=>tracked.has(slug)));
   }
   const snapshot:Snapshot = {day,version:SITE_VERSION,period:windows[0],google:g,yandex:y,top,
@@ -138,8 +153,9 @@ export function growthReport(s:Snapshot, prev?:Snapshot, history:Snapshot[] = []
     if (typeof data === 'string') {lines.push(name+' — '+data);continue;}
     const {current:c,previous:p} = data;
     lines.push(`${name} · показы ${p.impressions} → ${c.impressions}, клики ${p.clicks} → ${c.clicks}, CTR ${c.impressions ? (100*c.clicks/c.impressions).toFixed(1)+'%' : '—'}, позиция ${c.position ? c.position.toFixed(1) : '—'}`);
-    if (p.impressions>=20 && c.impressions<=p.impressions/2) lines.push('⚠ Показы упали минимум на 50%. Проверьте индексирование и доступность сайта.');
+    if (p.impressions>=100 && c.impressions<=p.impressions/2) lines.push('⚠ Показы упали минимум на 50%. Проверьте индексирование и доступность сайта.');
     if (data.queries.length) lines.push('Запросы для проверки: '+data.queries.slice(0,3).join(', '));
+    if (data.suggestions?.length) lines.push('Проверьте заголовки (28 дней): '+data.suggestions.slice(0,3).map(r=>r.keys[0]+' → '+r.keys[1]?.replace('https://pop-utka.app','')).join(', '));
     if (data.inspection) lines.push('Индекс Google: '+data.inspection);
   }
   lines.push(`Маршрутов с заявками: ${s.active}. Без прямых заявок: ${s.empty.length}. Возможных дублей: ${s.duplicates.length}.`);
@@ -149,17 +165,29 @@ export function growthReport(s:Snapshot, prev?:Snapshot, history:Snapshot[] = []
     const added = s.top.filter(x=>!prev.top.includes(x));
     if (added.length) lines.push('Новые на главной: '+added.join(', '));
   }
-  // После полных 7 дней на главной плюс задержка GSC сравниваем с последним
-  // окном до размещения. Отсутствие строки в выгрузке не считаем нулём.
-  const start = history.findIndex(h=>h.day===s.period.startDate);
-  const before = history.find(h=>h.period.endDate === new Date(Date.parse(s.period.startDate)-86400000).toISOString().slice(0,10));
-  if (start >= 0 && before && typeof before.google !== 'string' && typeof s.google !== 'string') {
-    const days = history.filter(h=>h.day>=s.period.startDate && h.day<=s.period.endDate);
-    const prior = history.find(h=>h.day===before.period.endDate);
-    for (const slug of history[start]!.top) {
-      if (!prior || prior.top.includes(slug) || days.length !== 7 || !days.every(h=>h.top.includes(slug))) continue;
-      const a = before.google.routes?.[slug], b = s.google.routes?.[slug];
-      if (a && b) lines.push(`Неделя на главной · ${slug}: показы Google ${a.impressions} → ${b.impressions}, клики ${a.clicks} → ${b.clicks}`);
+  // Складываем непересекающиеся недельные окна, пропуски не заменяем нулями.
+  const shift = (date:string,n:number)=>new Date(Date.parse(date)+n*86400000).toISOString().slice(0,10);
+  const byDay = new Map(history.map(h=>[h.day,h]));
+  const byEnd = new Map(history.map(h=>[h.period.endDate,h]));
+  for (const n of [7,14,28]) {
+    const start = shift(s.period.endDate,1-n);
+    const prior = byDay.get(shift(start,-1));
+    if (!prior) continue;
+    for (const slug of byDay.get(start)?.top ?? []) {
+      if (prior.top.includes(slug) || !Array.from({length:n},(_,i)=>byDay.get(shift(start,i))?.top.includes(slug)).every(Boolean)) continue;
+      function total(end:string) {
+        let impressions=0,clicks=0;
+        for(let i=0;i<n;i+=7) {
+          const g=byEnd.get(shift(end,-i))?.google;
+          const row=typeof g==='object' && g.routes?.[slug];
+          if (!row) return;
+          impressions+=row.impressions;
+          clicks+=row.clicks;
+        }
+        return {impressions,clicks};
+      }
+      const a=total(prior.day), b=total(s.period.endDate);
+      if (a && b) lines.push(n+' дней на главной · '+slug+': показы Google '+a.impressions+' → '+b.impressions+', клики '+a.clicks+' → '+b.clicks);
     }
   }
   return lines.join('\n');

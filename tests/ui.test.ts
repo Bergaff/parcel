@@ -327,6 +327,10 @@ function makeFetch(calls: string[]) {
         return {
           body: {
             domain: 'pop-utka.app',
+            growth:[{day:'2026-09-28',report:'Сводка',top:[],empty:[],duplicates:[],analytics:{
+              end:'2026-09-24',daily:[{keys:['2026-09-24'],impressions:41,clicks:2}],
+              terms:[{keys:['попутка брест'],impressions:41,clicks:2,position:11}],suggestions:[],
+            }}],
             google:{configured:true,sites:[],property:'',attempt:{result:'disabled'}},
             ai: {
               runs: [
@@ -1234,6 +1238,8 @@ describe('админка', () => {
     expect(text('admin-list')).toContain('выключен Google Search Console API');
     expect(text('admin-list')).toContain('Подключить Google Search Console');
     const rows = Array.from(win.document.querySelectorAll('#admin-list .stats-table tbody tr'));
+    expect(text('admin-list')).toContain('Показы · 41');
+    expect(rows.shift()?.textContent).toContain('попутка брест');
     expect(rows.length).toBe(2);
     expect(rows[0]?.textContent).toContain('передать посылку варшава минск');
     expect(rows[0]?.textContent).toContain('№ 7');
