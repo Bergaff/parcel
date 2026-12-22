@@ -3493,22 +3493,49 @@ async function renderAdminSeo() {
   if (seoBusy) return;
   listEl.replaceChildren(el('p', { class: 'empty-note', text: 'загружаю…' }));
   let data;
+  let status = 0;
+  let reason = '';
+  const key = adminKey();
+  const stale = () => adminTab !== 'seo' || key !== adminKey();
   try {
     const res = await adminApi('/api/admin/seo');
-    if (!res.ok) throw new Error('network');
-    data = await res.json();
+    status = res.status;
+    if (res.ok) {
+      const parsed = await res.json();
+      if (!parsed?.serp || !parsed?.ai) throw new Error('schema');
+      data = parsed;
+    } else reason = 'Сводка SEO недоступна (HTTP ' + status + ').';
   } catch {
-    listEl.replaceChildren(el('p', {
-      class: 'empty-note',
-      text: 'Не получилось загрузить. Проверьте связь и нажмите «обновить».',
-    }));
+    reason = status ? 'Сервер вернул некорректную сводку SEO.' : 'Нет ответа от сервера SEO. Проверьте соединение и блокировщик запросов.';
+  }
+  if (stale()) return;
+  if (status === 401) {
+    localStorage.removeItem(ADMIN_KEY_STORAGE);
+    $('#admin-login').hidden = false;
+    $('#admin-panel').hidden = true;
+    $('#admin-key').value = '';
+    $('#admin-err').textContent = 'Ключ администратора не принят (401). Войдите ещё раз.';
+    $('#admin-err').hidden = false;
     return;
   }
-
+  let google = data?.google;
+  if (!google) {
+    try {
+      const response = await adminApi('/api/admin/google/status');
+      if (response.ok) google = await response.json();
+    } catch { /* покажем отдельное сообщение о настройках */ }
+  }
+  if (stale()) return;
   listEl.replaceChildren();
-
-  if (data.google) listEl.append(googleCard(data.google));
+  if (google) listEl.append(googleCard(google));
   else listEl.append(el('p',{text:'Не удалось получить состояние подключения Google.'}));
+  if (!data) {
+    listEl.append(el('p',{class:'empty-note',text:reason+' Нажмите «обновить», чтобы повторить.'}));
+    return;
+  }
+  if (data.warnings?.length) {
+    listEl.append(el('p',{class:'empty-note',text:'Временно недоступны разделы: '+data.warnings.join(', ')+'.'}));
+  }
   const snapshots = data.growth || [];
   const card = el('section', { class:'admin-card' }, [
     el('h3', { text:'Поиск и изменения сайта' }),

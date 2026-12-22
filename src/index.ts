@@ -3,7 +3,7 @@ import { Hono } from 'hono';
 import type { Env, ListingInput, ListingType } from './types';
 import { normalizeCity, parseRecurring } from './parser';
 import { renderListingsCsv } from './listing-csv';
-import { saveRouteDays, STALE_BOARD_DAYS, addReport, archiveExpired, autoPublishStats, clearRejected, countPending, createListing, createListingSafe, deleteListing, deleteListings, deleteMatchRun, deleteSetting, findDuplicate, listForDuplicateSweep, ensureChatLinksTable, findRelated, gatherWatchStats, getChatLinks, getSetting, isAdminOrigin, isHiddenRequestInput, lastAiRunAt, lastSerpCheckAt, listAiRuns, listDailyStats, listCarryStats, carryCategoryBoard, itemViewWindows, listMostViewed, listTopUsernames, listRejected, listSerpHistory, listSerpQueries, isPersonOrigin, listPending, loadStatsSnapshots, pruneDuplicatePending, pruneMatchRuns, pruneRejected, pruneStalePending, archiveFarDepartures, publicListing, relatedListings, getCounts, getListingById, bumpListingView, getMatchRun, listAdminBoard, listAllForExport, countFarDepartures, countStaleBoard, listForMatching, listMatchRuns, listListings, listSourceChats, resetForumStats, saveMatchRun, scrubContactUsernames, setListingPin, setSetting, updateListing, updateListingStatus, upsertChatLink } from './store';
+import { restoreSeoTables, saveRouteDays, STALE_BOARD_DAYS, addReport, archiveExpired, autoPublishStats, clearRejected, countPending, createListing, createListingSafe, deleteListing, deleteListings, deleteMatchRun, deleteSetting, findDuplicate, listForDuplicateSweep, ensureChatLinksTable, findRelated, gatherWatchStats, getChatLinks, getSetting, isAdminOrigin, isHiddenRequestInput, lastAiRunAt, lastSerpCheckAt, listAiRuns, listDailyStats, listCarryStats, carryCategoryBoard, itemViewWindows, listMostViewed, listTopUsernames, listRejected, listSerpHistory, listSerpQueries, isPersonOrigin, listPending, loadStatsSnapshots, pruneDuplicatePending, pruneMatchRuns, pruneRejected, pruneStalePending, archiveFarDepartures, publicListing, relatedListings, getCounts, getListingById, bumpListingView, getMatchRun, listAdminBoard, listAllForExport, countFarDepartures, countStaleBoard, listForMatching, listMatchRuns, listListings, listSourceChats, resetForumStats, saveMatchRun, scrubContactUsernames, setListingPin, setSetting, updateListing, updateListingStatus, upsertChatLink } from './store';
 import { holdReasons } from './auto-publish';
 import type { SerpCheck } from './store';
 import { collectGrowth, growthHistory, growthReport } from './growth';
@@ -1105,12 +1105,42 @@ async function seoCheckGate(env: Env, key: string): Promise<boolean> {
   } catch { /* KV недоступен — пускаем без ограничений */ return true; }
 }
 
+app.get('/api/admin/google/status', async c => {
+  const google = await googleStatus(c.env).catch(() => null);
+  return google ? c.json(google) : c.json({error:'Не удалось прочитать настройки Google в D1.'},503);
+});
+
 app.get('/api/admin/seo', async (c) => {
   c.header('Cache-Control','no-store');
-  const [aiRuns, queries, history] = await Promise.all([
-    listAiRuns(c.env),
-    listSerpQueries(c.env),
-    listSerpHistory(c.env),
+  const warnings: string[] = [];
+  let repair: Promise<void> | undefined;
+  async function section<T>(label: string, load: () => Promise<T>, fallback: T): Promise<T> {
+    try {
+      return await load();
+    } catch (error) {
+      if (/no such table: (?:main\.)?(ai_runs|serp_queries|serp_checks)\b/i.test(String(error))) {
+        try {
+          repair ??= restoreSeoTables(c.env);
+          await repair;
+          return await load();
+        } catch { /* остальные разделы по-прежнему доступны */ }
+      }
+      console.error('SEO: недоступен раздел',label);
+      warnings.push(label);
+      return fallback;
+    }
+  }
+  const [aiRuns, queries, history, google, growth] = await Promise.all([
+    section('Common Crawl и Wayback', () => listAiRuns(c.env), []),
+    section('Поисковые запросы', () => listSerpQueries(c.env), []),
+    section('История позиций', () => listSerpHistory(c.env), []),
+    section('Настройки Google', () => googleStatus(c.env), null),
+    section('Сводки SEO', async () => {
+      const log = await growthHistory(c.env);
+      return log.map((s,i) => ({
+        day:s.day, report:growthReport(s,log[i+1],log),top:s.top, empty:s.empty,duplicates:s.duplicates,
+      }));
+    }, []),
   ]);
   // последняя и предпоследняя проверка на запрос — позиция сейчас и динамика
   const byQuery = new Map<string, SerpCheck[]>();
@@ -1124,10 +1154,7 @@ app.get('/api/admin/seo', async (c) => {
     return { ...q, last: list[0] ?? null, prev: list[1] ?? null };
   });
   return c.json({
-    google: await googleStatus(c.env).catch(()=>null),
-    growth: await growthHistory(c.env).then(log => log.map((s,i) => ({
-      day:s.day, report:growthReport(s,log[i+1],log),top:s.top, empty:s.empty,duplicates:s.duplicates,
-    }))).catch(() => []),
+    google, growth, warnings,
     domain: siteDomain(c.env.SITE_URL),
     ai: { runs: aiRuns },
     serp: {

@@ -49,6 +49,7 @@ const FRESH_MARK = '(данные с сервера свежее)';
 
 /** Что может подкрутить тест: задержка сети и поведение админки. */
 const server = {
+  seoUnavailable:false,
   detailDelayMs: 0,
   approvedDuplicate: null as Loose | null,
   cleanedIds: [] as string[],
@@ -320,7 +321,9 @@ function makeFetch(calls: string[]) {
         }
         return { body: { at: server.metrikaAt, periods: server.metrikaPeriods ?? {} } };
       }
+      if (path === '/api/admin/google/status') return {body:{configured:true,sites:[],property:''}};
       if (path === '/api/admin/seo') {
+        if (server.seoUnavailable) return {status:503,body:{error:'unavailable'}};
         return {
           body: {
             domain: 'pop-utka.app',
@@ -1207,6 +1210,20 @@ describe('админка', () => {
     await settle(80);
     expect(text('admin-count')).toContain('повторов отклонено: 18');
     server.dupesPruned = 0;
+  });
+
+  it('при HTTP 503 сводки остаётся доступен вход в Google',async()=>{
+    server.seoUnavailable=true;
+    try {
+      byId('admin-tab-seo').click();
+      await settle(100);
+      expect(text('admin-list')).toContain('Подключить Google Search Console');
+      expect(text('admin-list')).toContain('HTTP 503');
+    } finally {
+      server.seoUnavailable=false;
+      byId('admin-tab-pending').click();
+      await settle(80);
+    }
   });
 
   it('вкладка SEO: позиции с динамикой и присутствие в корпусах ИИ', async () => {

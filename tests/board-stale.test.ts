@@ -334,3 +334,24 @@ it.skipIf(!Sqlite)('срез до очистки переживает удале
   await saveRouteDays(env);
   expect((await listRoutePairs(env))[0]?.recent).toMatchObject({week:1,month:2,partial:true});
 });
+
+it.skipIf(!Sqlite)('SEO восстанавливает таблицы 0008 и переживает ошибку одного источника',async()=>{
+  const {env,db}=sqliteEnv();
+  db.exec('CREATE TABLE settings (key TEXT PRIMARY KEY,value TEXT NOT NULL)');
+  Object.assign(env.DB,{batch:async (queries:{run:()=>Promise<unknown>}[])=>Promise.all(queries.map(q=>q.run()))});
+  Object.assign(env,{ADMIN_API_TOKEN:'key',GSC_CLIENT_ID:'id',GSC_CLIENT_SECRET:'test',KV:{get:async()=>null}});
+  const get=async (path='seo',auth='key')=>worker.fetch(new Request('https://pop-utka.app/api/admin/'+path,
+    {headers:{Authorization:'Bearer '+auth}}),env,{waitUntil(){}} as unknown as ExecutionContext);
+  expect((await get('google/status','bad')).status).toBe(401);
+  const first=await get();
+  expect(first.status).toBe(200);
+  expect(await first.json()).toMatchObject({warnings:[],google:{configured:true},ai:{runs:[]}});
+  expect(db.prepare('SELECT * FROM serp_queries').all()).toHaveLength(20);
+  db.exec("INSERT INTO ai_runs VALUES ('test','commoncrawl','one',7,'broken','2026-01-02')");
+  expect(await (await get()).json()).toMatchObject({ai:{runs:[{pages:7,urls:[]}]}});
+  db.exec('ALTER TABLE serp_checks RENAME COLUMN checked_at TO old_date');
+  const partial=await get();
+  expect(partial.status).toBe(200);
+  expect(await partial.json()).toMatchObject({google:{configured:true},warnings:['История позиций'],ai:{runs:[{pages:7}]}});
+  expect(await (await get('google/status')).json()).toMatchObject({configured:true});
+});

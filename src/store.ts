@@ -2141,6 +2141,44 @@ export interface AiRun {
   checkedAt: string;
 }
 
+// Для D1, где пропустили миграцию 0008. Запускаем только при отсутствии
+// таблицы, без перезаписи прежних результатов и выбранных запросов.
+export async function restoreSeoTables(env: Env) {
+  await env.DB.batch([
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS ai_runs ( id TEXT PRIMARY KEY, kind TEXT NOT NULL, label TEXT NOT NULL, pages INTEGER NOT NULL DEFAULT 0, urls TEXT, checked_at TEXT NOT NULL )`),
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS serp_queries ( id TEXT PRIMARY KEY, engine TEXT NOT NULL DEFAULT 'google', query TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL )`),
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS serp_checks ( id TEXT PRIMARY KEY, query_id TEXT NOT NULL, checked_at TEXT NOT NULL, position INTEGER, found_url TEXT, top TEXT )`),
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_serp_checks_query_time ON serp_checks(query_id, checked_at DESC)`),
+    env.DB.prepare(`INSERT OR IGNORE INTO serp_queries (id, engine, query, active, created_at) VALUES ('q01', 'google', 'передать посылку варшава минск', 1, datetime('now')),
+      ('q02', 'google', 'передать посылку минск варшава', 1, datetime('now')),
+      ('q03', 'google', 'попутка передачка груз', 1, datetime('now')),
+      ('q04', 'google', 'передать посылку брест варшава', 1, datetime('now')),
+      ('q05', 'google', 'доставка посылок попутным транспортом', 1, datetime('now')),
+      ('q06', 'google', 'попутка груз гродно белосток', 1, datetime('now')),
+      ('q07', 'google', 'передать документы варшава минск', 1, datetime('now')),
+      ('q08', 'google', 'поиск попутки для посылки', 1, datetime('now')),
+      ('q09', 'google', 'посылка попутчикам минск москва', 1, datetime('now')),
+      ('q10', 'google', 'передать посылку варшава гродно', 1, datetime('now')),
+      ('q11', 'yandex', 'попутка передача посылок', 1, datetime('now')),
+      ('q12', 'yandex', 'передать посылку варшава минск', 1, datetime('now')),
+      ('q13', 'yandex', 'доска объявлений попутки посылки', 1, datetime('now')),
+      ('q14', 'yandex', 'возить посылки попутно варшава', 1, datetime('now')),
+      ('q15', 'yandex', 'передачка груза брест минск', 1, datetime('now')),
+      ('q16', 'yandex', 'попутный перевозчик посылок польша беларусь', 1, datetime('now')),
+      ('q17', 'yandex', 'найти попутку для передачи посылки', 1, datetime('now')),
+      ('q18', 'yandex', 'посылки попутками минск варшава', 1, datetime('now')),
+      ('q19', 'yandex', 'передача вещей попутчиками гродно', 1, datetime('now')),
+      ('q20', 'yandex', 'попутка доставка белосток минск', 1, datetime('now'))`),
+  ]);
+}
+
+function seoStrings(value: unknown): string[] {
+  try {
+    const list: unknown = JSON.parse(String(value ?? '[]'));
+    return Array.isArray(list) ? list.filter((x): x is string => typeof x === 'string') : [];
+  } catch { return []; }
+}
+
 /** Записать замер присутствия. */
 export async function saveAiRun(
   env: Env,
@@ -2164,7 +2202,7 @@ export async function listAiRuns(env: Env, limit = 80): Promise<AiRun[]> {
     kind: r.kind as AiRun['kind'],
     label: String(r.label),
     pages: Number(r.pages ?? 0),
-    urls: Array.isArray(JSON.parse(String(r.urls ?? '[]'))) ? JSON.parse(String(r.urls ?? '[]')) as string[] : [],
+    urls: seoStrings(r.urls),
     checkedAt: String(r.checked_at),
   }));
 }
@@ -2223,7 +2261,7 @@ export async function listSerpHistory(env: Env, limit = 400): Promise<SerpCheck[
     checkedAt: String(r.checked_at),
     position: r.position == null ? null : Number(r.position),
     foundUrl: r.found_url ? String(r.found_url) : null,
-    top: (() => { try { return JSON.parse(String(r.top ?? '[]')) as string[]; } catch { return []; } })(),
+    top: seoStrings(r.top),
   }));
 }
 
