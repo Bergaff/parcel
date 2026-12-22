@@ -1,0 +1,125 @@
+import type { Env } from './types';
+import { deleteSetting, getSetting, setSetting } from './store';
+
+export const CALLBACK = 'https://pop-utka.app/api/admin/google/callback';
+export const GSC_COOKIE = '__Host-gsc-verifier';
+const SCOPE = 'https://www.googleapis.com/auth/webmasters.readonly';
+const FLOW = 'gsc:pending';
+const CONNECTION = 'gsc:connection';
+const allowed = ['sc-domain:pop-utka.app', 'https://pop-utka.app/'];
+const encoder = new TextEncoder();
+const encode = (data: Uint8Array) => btoa(String.fromCharCode(...data));
+const decode = (s:string) => Uint8Array.from(atob(s),c=>c.charCodeAt(0));
+const safe = (data:Uint8Array) => encode(data).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+const random = () => safe(crypto.getRandomValues(new Uint8Array(32)));
+const challenge = async (value:string) => safe(new Uint8Array(await crypto.subtle.digest('SHA-256',encoder.encode(value))));
+
+type Account = { sites:string[]; property:string; encrypted:string; connectedAt:string };
+async function read(env:Env):Promise<Account|null|undefined> {
+  if (!env.DB) return undefined;
+  const raw = await getSetting(env,CONNECTION);
+  return raw ? JSON.parse(raw) as Account|null : undefined;
+}
+
+async function encryptionKey(env:Env) {
+  const digest = await crypto.subtle.digest('SHA-256',encoder.encode('pop-utka/gsc/v1/'+env.GSC_CLIENT_SECRET));
+  return crypto.subtle.importKey('raw',digest,'AES-GCM',false,['encrypt','decrypt']);
+}
+async function seal(env:Env,token:string) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = await crypto.subtle.encrypt({name:'AES-GCM',iv},await encryptionKey(env),encoder.encode(token));
+  return encode(iv)+'.'+encode(new Uint8Array(data));
+}
+async function open(env:Env,value:string) {
+  const [iv,data] = value.split('.');
+  const plain = await crypto.subtle.decrypt({name:'AES-GCM',iv:decode(iv!)},await encryptionKey(env),decode(data!));
+  return new TextDecoder().decode(plain);
+}
+
+export async function googleCredentials(env:Env) {
+  const account = await read(env);
+  if (account === null) return null; // отключение блокирует и прежнюю переменную окружения
+  if (account) {
+    if (!account.property) return null;
+    return {token:await open(env,account.encrypted),property:account.property};
+  }
+  return env.GSC_REFRESH_TOKEN ? {token:env.GSC_REFRESH_TOKEN,property:env.GSC_PROPERTY || allowed[0]!} : null;
+}
+
+export async function googleStatus(env:Env) {
+  const configured = !!(env.GSC_CLIENT_ID && env.GSC_CLIENT_SECRET);
+  const a = await read(env);
+  const legacy = a === undefined && !!env.GSC_REFRESH_TOKEN;
+  const property = a?.property || (legacy ? env.GSC_PROPERTY || allowed[0] : '');
+  const last = await getSetting(env,'gsc:last');
+  return {configured,property,sites:a?.sites ?? [],connectedAt:a?.connectedAt,legacy,
+    last: last ? JSON.parse(last) as {at:string;property:string} : null};
+}
+
+export async function startGoogle(env:Env) {
+  const verifier = random();
+  const state = random();
+  const code_challenge = await challenge(verifier);
+  const query = new URLSearchParams({client_id:env.GSC_CLIENT_ID!,redirect_uri:CALLBACK,
+    response_type:'code',scope:SCOPE,access_type:'offline',prompt:'consent select_account',
+    state,code_challenge,code_challenge_method:'S256'});
+  await setSetting(env,FLOW,JSON.stringify({state,code_challenge,expires:Date.now()+600000}));
+  return {verifier,url:'https://accounts.google.com/o/oauth2/v2/auth?'+query};
+}
+
+type Sites = {siteEntry?: Array<{siteUrl:string;permissionLevel:string}>};
+export async function finishGoogle(env:Env, query:URLSearchParams, verifier:string|null) {
+  const state = query.get('state');
+  if (!verifier || !state || !env.GSC_CLIENT_ID || !env.GSC_CLIENT_SECRET) return 'expired';
+  const raw = await getSetting(env,FLOW);
+  if (!raw) return 'expired';
+  const flow = JSON.parse(raw);
+  if (flow.expires < Date.now() || state !== flow.state || flow.code_challenge !== await challenge(verifier)) return 'expired';
+  const claim = await env.DB.prepare('DELETE FROM settings WHERE key = ? AND value = ?').bind(FLOW,raw).run();
+  if (claim.meta.changes !== 1) return 'expired';
+  const code = query.get('code');
+  if (!code || query.has('error')) return 'cancelled';
+  const response = await fetch('https://oauth2.googleapis.com/token',{
+    method:'POST',redirect:'error',signal:AbortSignal.timeout(10000),
+    body:new URLSearchParams({client_id:env.GSC_CLIENT_ID,client_secret:env.GSC_CLIENT_SECRET,
+      grant_type:'authorization_code',code,code_verifier:verifier,redirect_uri:CALLBACK}),
+  });
+  if (!response.ok) return 'exchange';
+  const tokens = await response.json<{access_token?:string;refresh_token?:string}>();
+  if (!tokens.access_token || !tokens.refresh_token) return 'refresh';
+  const list = await fetch('https://www.googleapis.com/webmasters/v3/sites',{
+    headers:{Authorization:'Bearer '+tokens.access_token},redirect:'error',signal:AbortSignal.timeout(10000),
+  });
+  if (!list.ok) return 'api';
+  const entries = (await list.json<Sites>()).siteEntry ?? [];
+  const sites = allowed.filter(site=>entries.some(e=>e.siteUrl===site &&
+    ['siteOwner','siteFullUser','siteRestrictedUser'].includes(e.permissionLevel)));
+  if (!sites.length) return 'missing';
+  const property = sites.includes(env.GSC_PROPERTY || '') ? env.GSC_PROPERTY! : sites.length===1 ? sites[0]! : '';
+  const account:Account = {sites,property,encrypted:await seal(env,tokens.refresh_token),connectedAt:new Date().toISOString()};
+  await setSetting(env,CONNECTION,JSON.stringify(account));
+  await deleteSetting(env,'gsc:last');
+  return property ? 'connected' : 'choose';
+}
+
+export async function selectGoogle(env:Env,property:string) {
+  const a = await read(env);
+  if (!a?.sites.includes(property)) return false;
+  await setSetting(env,CONNECTION,JSON.stringify({...a,property}));
+  return true;
+}
+
+export async function disconnectGoogle(env:Env) {
+  const a = await read(env);
+  await setSetting(env,CONNECTION,'null');
+  await deleteSetting(env,FLOW);
+  await deleteSetting(env,'gsc:last');
+  await env.KV.delete('growth:boost').catch(()=>undefined);
+  if (!a) return false;
+  try {
+    const token = await open(env,a.encrypted);
+    return (await fetch('https://oauth2.googleapis.com/revoke',{
+      method:'POST',body:new URLSearchParams({token}),redirect:'error',signal:AbortSignal.timeout(8000),
+    })).ok;
+  } catch { return false; }
+}

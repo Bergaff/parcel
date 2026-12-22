@@ -4,10 +4,14 @@
 
 ## Google Search Console
 
-1. В [Search Console](https://search.google.com/search-console/) проверьте, как записан ресурс. По умолчанию используется доменный ресурс `sc-domain:pop-utka.app`. Для ресурса с префиксом укажите в `GSC_PROPERTY` точный адрес, например `https://pop-utka.app/`.
-2. В [Google Cloud Console](https://console.cloud.google.com/apis/library/searchconsole.googleapis.com) включите Search Console API. В Google Auth Platform настройте аудиторию и создайте OAuth-клиент типа Web application. Для получения токена через [OAuth Playground](https://developers.google.com/oauthplayground/) укажите разрешённый адрес перенаправления `https://developers.google.com/oauthplayground`.
-3. В настройках Playground включите Use your own OAuth credentials, введите данные своего клиента, выберите Offline и принудительное подтверждение согласия. Запросите только область `https://www.googleapis.com/auth/webmasters.readonly`. Войдите под аккаунтом с доступом к ресурсу. Нажмите Exchange authorization code for tokens.
-4. Сохраните в Cloudflare секреты `GSC_CLIENT_ID`, `GSC_CLIENT_SECRET` и `GSC_REFRESH_TOKEN`. Последний — именно Refresh token. Для внешнего приложения в режиме Testing токен обычно живёт 7 дней. Для длительной работы настройте подходящий статус публикации в Google. После настройки можно убрать адрес Playground из списка перенаправлений.
+1. В [Google Cloud](https://console.cloud.google.com/apis/library/searchconsole.googleapis.com) включите Google Search Console API в проекте своего OAuth-клиента.
+2. В [Google Auth Platform → Clients](https://console.cloud.google.com/auth/clients) откройте клиент типа Web application. Добавьте в Authorized redirect URIs точный адрес `https://pop-utka.app/api/admin/google/callback` без завершающего слеша. Поле JavaScript origins для этого шага не подходит.
+3. Если секрет когда-либо публиковался, создайте новый и отключите старый. В Cloudflare сохраните `GSC_CLIENT_ID` и новый `GSC_CLIENT_SECRET`. Используйте отдельные значения каждого поля из JSON, без кавычек. Файл загружать не требуется.
+4. В Google Auth Platform → Audience при статусе Testing добавьте свой аккаунт в Test users. Для внешнего приложения в этом режиме Google обычно ограничивает срок действия токена обновления семью днями. Для длительной работы настройте статус публикации согласно требованиям Google.
+5. Откройте [админку](https://pop-utka.app/admin) → SEO → «Подключить Google Search Console». Выберите аккаунт с правами на сайт и разрешите чтение статистики. После возврата в админку выберите ресурс, если их два. Для всего домена подходит `sc-domain:pop-utka.app`. Для HTTPS с префиксом используйте `https://pop-utka.app/`. Если задана переменная `GSC_PROPERTY`, при подключении выбирается соответствующий доступный ресурс.
+6. Проверьте дату последней успешной синхронизации и сводку. При ошибке redirect_uri_mismatch проверьте точное совпадение адреса из шага 2. При ошибке доступа проверьте выбранный аккаунт и права на ресурс.
+
+Заявка на вход действует 10 минут в том же браузере. Новый запрос заменяет предыдущий. Сайт запрашивает только `webmasters.readonly`. Токен обновления хранится на сервере в D1 в зашифрованном виде. После смены Client Secret подключите Google заново. Прежняя переменная `GSC_REFRESH_TOKEN` поддерживается для старых установок. После подключения кнопкой её можно удалить. «Отключить Google» прекращает синхронизацию, удаляет сохранённый токен и запрашивает его отзыв у Google. Если отзыв не подтверждён, удалите доступ приложения в [настройках Google](https://myaccount.google.com/connections). История сводок сохраняется.
 
 ## Яндекс Вебмастер
 

@@ -1,3 +1,4 @@
+import { CALLBACK, GSC_COOKIE, startGoogle, finishGoogle, googleStatus, selectGoogle, disconnectGoogle } from './google-console';
 import { Hono } from 'hono';
 import type { Env, ListingInput, ListingType } from './types';
 import { normalizeCity, parseRecurring } from './parser';
@@ -812,6 +813,20 @@ app.get('/og-debug/:id', async (c) => {
 
 /* --------------------- Админка (API-ключ) ---------------------- */
 
+// Google возвращает браузер без Bearer. Только этот GET проверяется через
+// одноразовый state, HttpOnly cookie и PKCE. Остальные операции требуют ключ.
+app.get('/api/admin/google/callback', async c => {
+  c.header('Cache-Control','no-store');
+  c.header('Referrer-Policy','no-referrer');
+  const url = new URL(c.req.url);
+  if (url.origin !== new URL(CALLBACK).origin) return c.text('Неверный адрес возврата',400);
+  const verifier = getCookie(c.req.raw,GSC_COOKIE);
+  const result = await finishGoogle(c.env,url.searchParams,verifier).catch(()=>'failed');
+  if (result !== 'expired') c.header('Set-Cookie',GSC_COOKIE+'=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0');
+  if (result === 'connected') await c.env.KV.delete('growth:lock').catch(()=>undefined);
+  return c.redirect('/admin?gsc='+result,303);
+});
+
 app.use('/api/admin/*', async (c, next) => {
   const auth = c.req.header('Authorization') ?? '';
   if (!c.env.ADMIN_API_TOKEN || auth !== `Bearer ${c.env.ADMIN_API_TOKEN}`) {
@@ -819,6 +834,31 @@ app.use('/api/admin/*', async (c, next) => {
   }
   await next();
 });
+
+app.use('/api/admin/google/*', async (c,next) => {
+  c.header('Cache-Control','no-store');
+  const origin = new URL(CALLBACK).origin;
+  if (new URL(c.req.url).origin !== origin || (c.req.header('Origin') && c.req.header('Origin') !== origin)) {
+    return c.json({error:'Откройте админку на https://pop-utka.app/admin'},403);
+  }
+  await next();
+});
+
+app.post('/api/admin/google/connect', async c => {
+  if (!c.env.GSC_CLIENT_ID || !c.env.GSC_CLIENT_SECRET) return c.json({error:'Добавьте GSC_CLIENT_ID и GSC_CLIENT_SECRET в Cloudflare.'},400);
+  const {verifier,url} = await startGoogle(c.env);
+  c.header('Set-Cookie',GSC_COOKIE+'='+verifier+'; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600');
+  return c.json({url});
+});
+app.post('/api/admin/google/select', async c => {
+  const body = await c.req.json().catch(()=>null);
+  if (!await selectGoogle(c.env,body?.property)) return c.json({error:'Ресурс недоступен. Подключите аккаунт заново.'},400);
+  await c.env.KV.delete('growth:lock').catch(()=>undefined);
+  return c.json({ok:true});
+});
+app.post('/api/admin/google/disconnect',async c => c.json({revoked:await disconnectGoogle(c.env)}));
+
+
 
 app.get('/api/admin/pending', async (c) => {
   // тот же фикс клампа: listListings урезал perPage до 50 молча
@@ -1066,6 +1106,7 @@ async function seoCheckGate(env: Env, key: string): Promise<boolean> {
 }
 
 app.get('/api/admin/seo', async (c) => {
+  c.header('Cache-Control','no-store');
   const [aiRuns, queries, history] = await Promise.all([
     listAiRuns(c.env),
     listSerpQueries(c.env),
@@ -1083,6 +1124,7 @@ app.get('/api/admin/seo', async (c) => {
     return { ...q, last: list[0] ?? null, prev: list[1] ?? null };
   });
   return c.json({
+    google: await googleStatus(c.env).catch(()=>null),
     growth: await growthHistory(c.env).then(log => log.map((s,i) => ({
       day:s.day, report:growthReport(s,log[i+1],log),top:s.top, empty:s.empty,duplicates:s.duplicates,
     }))).catch(() => []),
@@ -1100,7 +1142,7 @@ app.post('/api/admin/seo/growth', async c => {
   if (!await seoCheckGate(c.env,'growth:lock')) return c.json({error:'Повторите через полчаса.'},429);
   try {
     const [snapshot] = await collectGrowth(c.env);
-    return c.json({ok:true,summary:{growth:true,checked:snapshot!.active}});
+    return c.json({ok:true,summary:{growth:true,checked:snapshot!.active,googleError:typeof snapshot!.google === 'string' ? 'Google: '+snapshot!.google : null}});
   } catch {
     return c.json({error:'Не удалось сохранить сводку. Проверьте KV и D1.'},503);
   }

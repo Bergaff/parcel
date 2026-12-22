@@ -1,3 +1,5 @@
+import { googleCredentials } from './google-console';
+import { setSetting } from './store';
 import type { Env } from './types';
 import { growthRoutes } from './seo-routes';
 import { mskTodayIso } from './util';
@@ -31,10 +33,21 @@ async function request<T>(url: string, init: RequestInit): Promise<T> {
   return response.json<T>();
 }
 const zero = {clicks:0, impressions:0, position:0};
+function googleFailure(error:unknown) {
+  if (error instanceof Error) {
+    if (/^HTTP (400|401)$/.test(error.message)) return 'срок доступа истёк или изменились ключи. Подключите Google заново';
+    if (error.message === 'HTTP 403') return 'проверьте права на ресурс и включение Search Console API';
+    if (error.message === 'HTTP 429') return 'лимит запросов исчерпан, повторите позднее';
+  }
+  return failure(error);
+}
 async function google(env: Env, windows: ReturnType<typeof periods>, inspect: string): Promise<Search|string> {
-  const {GSC_CLIENT_ID:client_id,GSC_CLIENT_SECRET:client_secret,GSC_REFRESH_TOKEN:refresh_token} = env;
-  if (!client_id || !client_secret || !refresh_token) return 'нужен доступ Search Console';
-  const siteUrl = env.GSC_PROPERTY || 'sc-domain:pop-utka.app';
+  const {GSC_CLIENT_ID:client_id,GSC_CLIENT_SECRET:client_secret} = env;
+  if (!client_id || !client_secret) return 'нужен доступ Search Console';
+  const account = await googleCredentials(env).catch(()=>undefined);
+  if (account === undefined) return 'не удалось прочитать подключение. Подключите Google заново';
+  if (!account) return 'нужен доступ Search Console';
+  const {token:refresh_token,property:siteUrl} = account;
   const {access_token} = await request<{access_token:string}>('https://oauth2.googleapis.com/token',{
     method:'POST', body:new URLSearchParams({client_id,client_secret,refresh_token,grant_type:'refresh_token'}),
   });
@@ -56,6 +69,7 @@ async function google(env: Env, windows: ReturnType<typeof periods>, inspect: st
     'https://searchconsole.googleapis.com/v1/urlInspection/index:inspect',{method:'POST',headers,
       body:JSON.stringify({siteUrl,inspectionUrl:new URL(inspect,env.SITE_URL || 'https://pop-utka.app').href,languageCode:'ru-RU'})})
     .then(d => d.inspectionResult.indexStatusResult?.coverageState || 'нет сведений').catch(() => 'ошибка проверки URL');
+  if (env.DB) await setSetting(env,'gsc:last',JSON.stringify({at:new Date().toISOString(),property:siteUrl}));
   return {current:a[0] ?? zero,previous:b[0] ?? zero,queries:opportunities(q),pages,routes,inspection:inspect+' — '+inspection};
 }
 
@@ -101,7 +115,7 @@ export async function collectGrowth(env: Env) {
   const top = audit.ranked.slice(0,6).map(r=>r.slug);
   const urls = ['/',...top.map(s=>'/r/'+s)];
   const [g,y] = await Promise.all([
-    google(env,windows,urls[Math.floor(Date.parse(day)/86400000)%urls.length]!).catch(failure),
+    google(env,windows,urls[Math.floor(Date.parse(day)/86400000)%urls.length]!).catch(googleFailure),
     yandex(env,windows).catch(failure),
   ]);
   const boost = typeof g === 'string' ? [] : audit.ranked.filter(r=>g.pages.includes('/r/'+r.slug)).map(r=>r.slug);

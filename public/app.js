@@ -386,7 +386,17 @@ async function route() {
   else if (r.view === 'bot') showView('bot');
   else if (r.view === 'terms') showView('terms');
   else if (r.view === 'privacy') showView('privacy');
-  else if (r.view === 'admin') { showView('admin'); await loadAdmin(); }
+  else if (r.view === 'admin') {
+    showView('admin');
+    const result = new URLSearchParams(location.search).get('gsc');
+    if (result && Object.hasOwn(gscMessages,result)) {
+      history.replaceState(null,'','/admin');
+      toast(gscMessages[result]);
+      const initiated = sessionStorage.getItem('gsc:connecting');
+      sessionStorage.removeItem('gsc:connecting');
+      switchAdminTab('seo', result === 'connected' && initiated === 'yes' && !!adminKey());
+    } else await loadAdmin();
+  }
   else if (r.view === 'item') { showView('item'); await loadDetail(r.id); }
   else {
     showView('list');
@@ -3382,7 +3392,7 @@ async function renderAdminForum() {
   listEl.replaceChildren(...parts);
 }
 
-function switchAdminTab(tab) {
+function switchAdminTab(tab, syncGoogle = false) {
   adminTab = tab;
   // оба фильтра доски — только внутри доски
   if (tab !== 'board') { adminBoardOdd = false; adminBoardStale = false; }
@@ -3397,7 +3407,12 @@ function switchAdminTab(tab) {
   $('#admin-tab-forum').classList.toggle('on', tab === 'forum');
   $('#admin-tab-seo').classList.toggle('on', tab === 'seo');
   $('#admin-tab-settings').classList.toggle('on', tab === 'settings');
-  loadAdmin();
+  if (syncGoogle) {
+    $('#admin-login').hidden = true;
+    $('#admin-panel').hidden = false;
+    $('#admin-list').replaceChildren(el('p',{text:'Загружаю статистику Search Console…'}));
+    void adminSeoCheck('/api/admin/seo/growth');
+  } else loadAdmin();
 }
 
 /* ---------- SEO: позиции и присутствие в корпусах ИИ ---------- */
@@ -3422,6 +3437,56 @@ function serpPositionCell(last, prev) {
   return el('span', { class: 'mono' }, parts);
 }
 
+const gscMessages = {
+  connected: 'Google подключён. Загружаю статистику…',
+  choose: 'Выберите ресурс для синхронизации.',
+  expired: 'Ссылка устарела. Начните подключение заново в этом браузере.',
+  cancelled: 'Вход отменён. Настройки не изменились.',
+  exchange: 'Не удалось обменять код. Проверьте секрет и адрес возврата в Google Cloud.',
+  refresh: 'Google не выдал токен обновления. Повторите вход с подтверждением доступа.',
+  api: 'Проверьте, включён ли Google Search Console API в проекте.',
+  missing: 'Аккаунт не имеет доступа к pop-utka.app в Search Console. Выберите другой аккаунт.',
+  failed: 'Не удалось завершить подключение. Повторите попытку.',
+};
+
+async function googleAction(action, property) {
+  if (action === 'disconnect' && !confirm('Отключить Google и отозвать доступ приложения? Сохранённые сводки останутся.')) return;
+  try {
+    const response = await adminApi('/api/admin/google/'+action, {
+      method:'POST', headers:{'Content-Type':'application/json'},body:JSON.stringify({property}),
+    });
+    const data = await response.json();
+    if (!response.ok) return toast(data.error || 'Проверьте ключ администратора.');
+    if (action === 'connect') {
+      sessionStorage.setItem('gsc:connecting','yes');
+      location.assign(data.url);
+      return;
+    }
+    if (action === 'select') return adminSeoCheck('/api/admin/seo/growth');
+    toast(data.revoked ? 'Google отключён.' : 'Синхронизация остановлена. Проверьте доступ приложения в аккаунте Google.');
+    await renderAdminSeo();
+  } catch { toast('Ошибка связи с сервером. Попробуйте ещё раз.'); }
+}
+
+function googleCard(g) {
+  const connected = g.sites.length || g.legacy;
+  const card = el('section',{class:'admin-card'},[
+    el('h3',{text:'Google Search Console'}),
+    el('p',{text:!g.configured ? 'В Cloudflare нужны GSC_CLIENT_ID и GSC_CLIENT_SECRET.' :
+      g.property ? 'Ресурс: '+g.property : connected ? 'Выберите ресурс Попутки' : 'Google не подключён. Запросим доступ только для чтения.'}),
+  ]);
+  if (g.last && g.last.property === g.property) card.append(el('p',{text:'Последняя успешная синхронизация: '+new Date(g.last.at).toLocaleString('ru-RU')}));
+  if (g.configured) {
+    for (const site of g.sites) {
+      if (site !== g.property) card.append(el('button',{class:'btn btn-line',text:'Выбрать '+site,onclick:()=>googleAction('select',site)}));
+    }
+    card.append(el('button',{class:'btn btn-ink',text:connected?'Подключить заново':'Подключить Google Search Console',onclick:()=>googleAction('connect')}));
+  }
+  if (connected) card.append(el('button',{class:'btn btn-line',text:'Отключить Google',onclick:()=>googleAction('disconnect')}));
+  return card;
+}
+
+
 async function renderAdminSeo() {
   const listEl = $('#admin-list');
   $('#admin-count').textContent = 'SEO-видимость: позиции в поиске и присутствие сайта в открытых корпусах ИИ.';
@@ -3442,6 +3507,8 @@ async function renderAdminSeo() {
 
   listEl.replaceChildren();
 
+  if (data.google) listEl.append(googleCard(data.google));
+  else listEl.append(el('p',{text:'Не удалось получить состояние подключения Google.'}));
   const snapshots = data.growth || [];
   const card = el('section', { class:'admin-card' }, [
     el('h3', { text:'Поиск и изменения сайта' }),
@@ -3557,7 +3624,7 @@ async function adminSeoCheck(path) {
       toast(data.error || 'Не получилось проверить.');
     } else {
       const s = data.summary;
-      toast(s?.growth ? `Проверено направлений: ${s.checked}.` : s && s.cc
+      toast(s?.growth ? (s.googleError || `Проверено направлений: ${s.checked}.`) : s && s.cc
         ? `Готово: Common Crawl ${s.cc.map((x) => x.pages).join('/')} стр., Wayback ${s.wayback.pages} стр.`
         : `Готово: проверено ${s.checked}, в топ-20 — ${s.found}.`);
     }
@@ -3565,7 +3632,7 @@ async function adminSeoCheck(path) {
     toast('Не получилось проверить. Попробуйте ещё раз.');
   } finally {
     seoBusy = false;
-    await renderAdminSeo();
+    if (adminTab === 'seo') await renderAdminSeo();
   }
 }
 

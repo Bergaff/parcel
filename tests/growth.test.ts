@@ -62,7 +62,7 @@ it('при отказе Google остаются диагностика марш�
   env.YANDEX_WEBMASTER_TOKEN=undefined;
   vi.stubGlobal('fetch',async()=>new Response('private',{status:403}));
   const log=await collectGrowth(env);
-  expect(log[0]?.google).toBe('ошибка HTTP 403');
+  expect(log[0]?.google).toContain('проверьте права на ресурс');
   expect(log[0]?.top).toEqual(['minsk-brest']);
   expect(JSON.stringify(log)).not.toContain('private');
 });
