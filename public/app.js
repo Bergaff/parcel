@@ -3616,7 +3616,7 @@ async function renderAdminSeo() {
   const wayback = runs.find((r) => r.kind === 'wayback');
   const aiCard = el('section', { class: 'admin-card' }, [
     el('h3', { text: 'Common Crawl и Wayback Machine' }),
-    el('p', { class: 'empty-note', text: 'Проверяем до 500 записей каждого архива. Наличие страниц в архиве не подтверждает их использование для обучения ИИ.' }),
+    el('p', { class: 'empty-note', text: 'Проверяем до 500 записей на коллекцию. Если каталог Wayback недоступен, отдельно проверяем главную. Наличие страниц в архиве не подтверждает их использование для обучения ИИ.' }),
     el('button', {
       class: 'btn btn-line btn-sm',
       type: 'button',

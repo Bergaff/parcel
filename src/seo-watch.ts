@@ -11,6 +11,7 @@
  * Все внешние вызовы — чистые функции разбора ответов вынесены отдельно:
  * они тестируются юнитами без сети.
  */
+import { readCcFile } from './cc-file';
 import type { Env } from './types';
 import { getSetting, setSetting, listSerpQueries, saveAiRun, saveSerpChecks } from './store';
 
@@ -138,11 +139,14 @@ export async function fetchWaybackPresence(
   timeoutMs = 20000
 ): Promise<WaybackPresence> {
   const url = `https://web.archive.org/cdx/search/cdx`
-    + `?url=${encodeURIComponent(domain)}*&output=json&collapse=urlkey`
+    + `?url=${encodeURIComponent(domain)}&matchType=domain&output=json&collapse=urlkey`
     + `&filter=statuscode:200&fl=timestamp,original&limit=500`;
   const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
   if (!res.ok) throw new Error(`CDX HTTP ${res.status}`);
-  const { urls, lastSnapshot } = parseCdxRows(await res.json());
+  const rows = await res.json();
+  if (!Array.isArray(rows)) throw Error('CDX format');
+  const { urls, lastSnapshot } = parseCdxRows(rows);
+  if (rows.length && !urls.length && !(rows.length===1 && rows[0]?.[0]==='timestamp')) throw Error('CDX format');
   return { pages: urls.length, urls, lastSnapshot };
 }
 
@@ -212,14 +216,20 @@ export async function runAiVisibilityCheck(
       if (!ids.length) ids = [51,47,43,39,34,30].map(n=>'CC-MAIN-2026-'+n);
       warnings.push('Common Crawl не обновил список ('+status(e)+'). Использован резервный список коллекций.');
     }
+    let useFiles = false;
     for (const id of ids.slice(0,want)) {
       try {
-        const p = await fetchCcPresence(id,domain,10000);
+        const p = useFiles ? await readCcFile(id,domain) : await fetchCcPresence(id,domain,10000).catch(async e=>{
+          if (/HTTP 4/.test(status(e))) throw e;
+          useFiles = true;
+          return readCcFile(id,domain);
+        });
         const row = {label:id,pages:p.pages,urls:p.urls};
         await saveAiRun(env,{kind:'commoncrawl',...row});
         cc.push(row);
       } catch (e) {
         warnings.push(id+' недоступна ('+status(e)+').');
+        if (useFiles) break;
         if (/HTTP (429|5\d\d)/.test(status(e))) break;
       }
     }
@@ -230,7 +240,18 @@ export async function runAiVisibilityCheck(
       await saveAiRun(env,{kind:'wayback',label:'wayback',pages:result.pages,urls:result.urls});
       return result;
     } catch (e) {
-      warnings.push('Wayback Machine недоступна ('+status(e)+').');
+      try {
+        const res=await fetch('https://archive.org/wayback/available?url='+encodeURIComponent('https://'+domain+'/'),{signal:AbortSignal.timeout(8000)});
+        if (!res.ok) throw Error();
+        const {archived_snapshots:snap}=await res.json<{archived_snapshots?:{closest?:{available:boolean;timestamp:string}}}>();
+        if (!snap || typeof snap!=='object' || Array.isArray(snap)) throw Error();
+        const date=snap.closest?.timestamp;
+        if (Object.keys(snap).length && (!snap.closest?.available || !date || !/^\d{14}$/.test(date))) throw Error();
+        const result=date?'снимок от '+date.slice(0,4)+'-'+date.slice(4,6)+'-'+date.slice(6,8):'доступных снимков не найдено';
+        warnings.push('Wayback · '+new Date().toISOString().slice(0,10)+' · только главная — '+result+'. Список по сайту недоступен ('+status(e)+').');
+      } catch {
+        warnings.push('Wayback Machine недоступна ('+status(e)+').');
+      }
       return null;
     }
   }

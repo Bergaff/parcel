@@ -1199,7 +1199,7 @@ app.post('/api/admin/seo/growth', async c => {
 });
 
 app.post('/api/admin/seo/ai-check', async (c) => {
-  if (!(await seoCheckGate(c.env, 'seo-ai-lock'))) {
+  if (!(await seoCheckGate(c.env, 'seo-ai-lock-v2'))) {
     return c.json({ error: 'Проверка уже запускалась недавно — подождите полчаса.' }, 429);
   }
   try {
@@ -1207,7 +1207,7 @@ app.post('/api/admin/seo/ai-check', async (c) => {
     return c.json({ ok: true, summary });
   } catch (e) {
     // проверка не удалась — снимаем замок, чтобы можно было повторить сразу
-    await c.env.KV.delete('seo-ai-lock').catch(() => undefined);
+    await c.env.KV.delete('seo-ai-lock-v2').catch(() => undefined);
     return c.json({ error: e instanceof Error ? e.message : 'не получилось' }, 502);
   }
 });
