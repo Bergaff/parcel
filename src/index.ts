@@ -1160,7 +1160,7 @@ app.get('/api/admin/seo', async (c) => {
     section('Сводки SEO', async () => {
       const log = await growthHistory(c.env);
       return log.map((s,i) => ({
-        analytics:i===0 && typeof s.google==='object' ? {end:s.period.endDate,daily:s.google.daily,terms:s.google.terms,suggestions:s.google.suggestions}:undefined,
+        analytics:i===0 && typeof s.google==='object' ? {end:s.period.endDate,daily:s.google.daily,terms:s.google.terms,suggestions:s.google.suggestions,suggestionsNote:s.google.suggestionsNote}:undefined,
         day:s.day, report:growthReport(s,log[i+1],log),top:s.top, empty:s.empty,duplicates:s.duplicates,
       }));
     }, []),

@@ -672,7 +672,7 @@ interface RouteIndex {
   byPair: Map<string, string>;
   /** транслитный слаг → витринный (301, чтобы не плодить дубли) */
   aliasBySlug: Map<string, string>;
-  cityBySlug: Map<string, { city: string; stat?: CityStat }>;
+  cityBySlug: Map<string, { city: string; stat?: CityStat; also?: string[] }>;
   pairs: RoutePair[];
   cities: CityStat[];
   at: number;
@@ -686,6 +686,29 @@ const pairKey = (from: string, to: string) => `${from.toLowerCase()}|${to.toLowe
 /** Сбросить кэш индекса (тесты и принудительное обновление). */
 export function clearRouteIndexCache(): void {
   indexCache = null;
+}
+
+/** Статистика города по двум написаниям одного слага: суммы и свежая дата. */
+function mergeCityStat(a: CityStat, b: CityStat): CityStat {
+  return { city: a.city, count: a.count + b.count, active: a.active + b.active,
+    lastmod: a.lastmod > b.lastmod ? a.lastmod : b.lastmod };
+}
+
+/**
+ * Заявки города по всем написаниям его имени, порядок как на доске
+ * (закреплённые сверху, затем свежие). Нужно там, где одно имя страницы
+ * покрывает несколько написаний города в заявках.
+ */
+async function cityListings(env: Env, spellings: string[], field: 'from' | 'to', perPage: number): Promise<Listing[]> {
+  const pages = await Promise.all(spellings.map((city) => listListings(env, { [field]: city, perPage })));
+  const now = new Date().toISOString();
+  const seen = new Set<string>();
+  const pinned = (l: Listing) => (l.pinnedUntil && l.pinnedUntil > now ? 0 : 1);
+  const stamp = (l: Listing) => l.publishedAt || l.createdAt || '';
+  return pages.flatMap((p) => p.items)
+    .filter((l) => !seen.has(l.id) && seen.add(l.id))
+    .sort((a, b) => pinned(a) - pinned(b) || stamp(b).localeCompare(stamp(a)))
+    .slice(0, perPage);
 }
 
 async function routeIndex(env: Env, force = false): Promise<RouteIndex> {
@@ -731,15 +754,32 @@ async function routeIndex(env: Env, force = false): Promise<RouteIndex> {
     byPair.set(key, slug);
   }
 
-  // 3) города: известные нам (витрина подвала) + те, что встречаются в заявках
-  const cityBySlug = new Map<string, { city: string; stat?: CityStat }>();
+  // 3) города: известные нам (витрина подвала) + те, что встречаются в заявках.
+  //    Разные написания одного города дают один слаг: «Гуанчжоу» и «Гуаньчжоу»
+  //    — это guanchzhou в обоих случаях (мягкий знак транслит пропускает).
+  //    Раньше побеждало то написание, которое шло в списке последним, то есть
+  //    самое редкое: страница города показывала 2 заявки вместо 30 и выглядела
+  //    тонкой, а направления и «другие города» дублировали её же под вторым
+  //    именем. Теперь имя одно на слаг — известное из витрины, иначе самое
+  //    частое (cities отсортированы по числу заявок), а остальные написания
+  //    хранятся в also: страница собирает заявки и направления по всем ним.
+  const cityBySlug = new Map<string, { city: string; stat?: CityStat; also?: string[] }>();
   for (const city of Object.keys(CITY_COUNTRY)) {
     const slug = citySlug(city);
-    if (slug) cityBySlug.set(slug, { city });
+    if (slug && !cityBySlug.has(slug)) cityBySlug.set(slug, { city });
   }
   for (const stat of cities) {
     const slug = citySlug(stat.city);
-    if (slug) cityBySlug.set(slug, { city: stat.city, stat });
+    if (!slug) continue;
+    const known = cityBySlug.get(slug);
+    if (!known) {
+      cityBySlug.set(slug, { city: stat.city, stat });
+      continue;
+    }
+    if (known.city !== stat.city) (known.also ??= []).push(stat.city);
+    // статистика слага — по всем написаниям: иначе счётчик на странице и
+    // решение «пускать ли город в sitemap» считались бы по редкому варианту
+    known.stat = known.stat ? mergeCityStat(known.stat, stat) : stat;
   }
 
   // 4) местные написания маршрутов: «kyiv-lviv» → «kiev-lvov». Проверяем
@@ -777,7 +817,10 @@ export async function growthRoutes(env: Env) {
   for (const p of idx.pairs) {
     if (!idx.byPair.has(pairKey(p.fromCity,p.toCity))) duplicates.push(p.fromCity+' → '+p.toCity);
   }
-  return { ranked, duplicates, empty: routes.filter(r => !r.pair?.active).map(r => r.slug) };
+  // каталоги стран (/country/*) — тоже страницы индекса, их проверяем вместе
+  // с маршрутами
+  const countries = countryPages(idx).map((page) => page.slug);
+  return { ranked, duplicates, empty: routes.filter(r => !r.pair?.active).map(r => r.slug), countries };
 }
 
 /** Маршрут по слагу: витрина или живая пара из базы. */
@@ -796,7 +839,7 @@ export async function resolveRouteAlias(env: Env, slug: string): Promise<string 
 }
 
 /** Город по слагу. */
-export async function resolveCity(env: Env, slug: string): Promise<{ city: string; stat?: CityStat } | null> {
+export async function resolveCity(env: Env, slug: string): Promise<{ city: string; stat?: CityStat; also?: string[] } | null> {
   const idx = await routeIndex(env);
   return idx.cityBySlug.get(slug) ?? null;
 }
@@ -1160,26 +1203,31 @@ export async function buildCityPage(env: Env, slug: string, origin: string): Pro
   const found = await resolveCity(env, slug);
   if (!found) return null;
   const { city, stat } = found;
+  const also = found.also ?? [];
+  // все написания города, которые попали на эту страницу
+  const spellings = [city, ...also];
+  const named = new Set(spellings);
   const idx = await routeIndex(env);
   const country = CITY_COUNTRY[city]?.name ?? null;
 
-  const [outPage, inPage, chatLinks] = await Promise.all([
-    listListings(env, { from: city, perPage: 12 }),
-    listListings(env, { to: city, perPage: 12 }),
+  const [outItems, inItems, chatLinks] = await Promise.all([
+    cityListings(env, spellings, 'from', 12),
+    cityListings(env, spellings, 'to', 12),
     getChatLinks(env).catch(() => ({} as Record<string, string>)),
   ]);
-  const outItems = outPage.items;
-  const inItems = inPage.items;
 
-  const directionsOut = idx.pairs.filter((p) => p.fromCity === city).slice(0, 12);
-  const directionsIn = idx.pairs.filter((p) => p.toCity === city).slice(0, 12);
+  const directionsOut = idx.pairs.filter((p) => named.has(p.fromCity)).slice(0, 12);
+  const directionsIn = idx.pairs.filter((p) => named.has(p.toCity)).slice(0, 12);
   const otherCities = idx.cities
-    .filter((c) => c.city !== city && (country ? CITY_COUNTRY[c.city]?.name === country : true))
+    // второе написание того же города — не «другой город»: ссылка вела бы на
+    // эту же страницу
+    .filter((c) => !named.has(c.city) && (country ? CITY_COUNTRY[c.city]?.name === country : true))
     .slice(0, 12);
 
   const active = stat?.active ?? outItems.length + inItems.length;
-  // местные названия — для запросов на украинском/белорусском/польском
-  const altNames = cityAltNamesText(city);
+  // местные названия — для запросов на украинском/белорусском/польском;
+  // к ним добавляем написания из заявок, которые ведут на эту же страницу
+  const altNames = [cityAltNamesText(city), also.map(escapeHtml).join(', ')].filter(Boolean).join(', ');
   const gen = genitiveCity(city);
   const acc = accusativeCity(city);
   // «Попутки Гродно» — как этот город ищут («попутка гродно», «попутки гродно»):

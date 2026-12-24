@@ -41,7 +41,7 @@ vi.mock('../src/store', () => ({
 import {
   buildDayPage, buildCountryPage, buildCitiesIndexPage, buildCityPage, buildItemsSitemap, buildPagesSitemap, buildRoutePage,
   buildRoutesIndexPage, buildRoutesSitemap, buildSitemapXml, cityPathFor, clearRouteIndexCache,
-  footRoutes, knownCities, resolveCity, resolveRoute, resolveRouteAlias, routeDescription,
+  footRoutes, growthRoutes, knownCities, resolveCity, resolveRoute, resolveRouteAlias, routeDescription,
   routeAltSlugs, routePathFor, routeTitle, SEO_ROUTES, tripBlock, tripFaq,
 } from '../src/seo-routes';
 import { cityAliasSlug, cityAltNamesText } from '../src/seo-routes';
@@ -471,9 +471,66 @@ describe('страница города', () => {
   it('нет такого города — null', async () => {
     expect(await buildCityPage(env, 'fu', ORIGIN)).toBeNull();
   });
+
+  it('два написания одного города — одна страница со всеми заявками', async () => {
+    // «Гуанчжоу» и «Гуаньчжоу» транслитом дают один слаг guanchzhou: мягкий
+    // знак таблица не передаёт. Именно такой дубль отчёт показал 24.12.2026.
+    // Раньше на слаге побеждало последнее написание в списке — самое редкое, и
+    // страница города теряла заявки основного написания, то есть была тонкой.
+    db.listings = [
+      listing({ id: 'gz-1', fromCity: 'Гуанчжоу', toCity: 'Минск', publishedAt: '2026-12-18T10:00:00.000Z' }),
+      listing({ id: 'gz-2', fromCity: 'Гуанчжоу', toCity: 'Брест', publishedAt: '2026-12-17T10:00:00.000Z' }),
+      listing({ id: 'gz-3', fromCity: 'Гуаньчжоу', toCity: 'Гродно', publishedAt: '2026-12-19T10:00:00.000Z' }),
+    ];
+    db.pairs = [
+      { fromCity: 'Гуанчжоу', toCity: 'Минск', total: 2, active: 2, lastmod: '2026-12-18' },
+      { fromCity: 'Гуаньчжоу', toCity: 'Гродно', total: 1, active: 1, lastmod: '2026-12-19' },
+    ];
+    db.cities = [
+      { city: 'Гуанчжоу', count: 2, active: 2, lastmod: '2026-12-18' },
+      { city: 'Гуаньчжоу', count: 1, active: 1, lastmod: '2026-12-19' },
+      { city: 'Минск', count: 1, active: 1, lastmod: '2026-12-18' },
+    ];
+    clearRouteIndexCache();
+
+    const found = await resolveCity(env, 'guanchzhou');
+    expect(found?.city).toBe('Гуанчжоу');            // имя — у более частого написания
+    expect(found?.also).toEqual(['Гуаньчжоу']);
+    expect(found?.stat).toEqual({ city: 'Гуанчжоу', count: 3, active: 3, lastmod: '2026-12-19' });
+
+    const html = await buildCityPage(env, 'guanchzhou', ORIGIN);
+    // заявки обоих написаний на одной странице
+    expect(html).toContain('href="/item/gz-1"');
+    expect(html).toContain('href="/item/gz-2"');
+    expect(html).toContain('href="/item/gz-3"');
+    // второе написание подписано для поиска, а не спрятано
+    expect(html).toContain('другие названия: Гуаньчжоу');
+    // направления считаются по обоим написаниям
+    expect(html).toContain('href="/r/guanchzhou-grodno"');
+    // счётчик — сумма написаний
+    expect(html).toContain('3 заявки сейчас');
+    // «Другие города» не предлагает эту же страницу под вторым именем
+    expect(html).toContain('href="/gorod/minsk"');
+    expect(html).not.toMatch(/href="\/gorod\/guanchzhou"[^>]*>Гуаньчжоу/);
+  });
 });
 
 describe('каталоги', () => {
+  it('аудит роста перечисляет каталоги стран: их тоже проверяем в индексе', async () => {
+    db.pairs = [
+      { fromCity: 'Варшава', toCity: 'Минск', total: 5, active: 4, lastmod: '2026-09-16' },
+      { fromCity: 'Краков', toCity: 'Гродно', total: 2, active: 2, lastmod: '2026-09-17' },
+    ];
+    clearRouteIndexCache();
+    const audit = await growthRoutes(env);
+    expect(audit.countries).toContain('poland-belarus');
+    // порядок — по приоритету (число живых заявок): 4 у varshava-minsk, 2 у krakov-grodno
+    expect(audit.ranked.map((r) => r.slug)).toEqual(['varshava-minsk', 'krakov-grodno']);
+    expect(audit.duplicates).toEqual([]);
+    // витринные маршруты без живых заявок — те самые «без прямых заявок» из отчёта
+    expect(audit.empty).toContain('varshava-lvov');
+  });
+
   it('/routes перечисляет витрину и живые пары, счётчики рядом', async () => {
     const html = await buildRoutesIndexPage(env, ORIGIN);
     expect(html).toContain('href="/r/varshava-minsk"');
@@ -758,7 +815,6 @@ it('сегодня и завтра отбирают только предлож�
   } finally { vi.useRealTimers(); }
 });
 
-import { growthRoutes } from '../src/seo-routes';
 it('свежие маршруты на главной, статистика и контроль пустой витрины', async () => {
   Object.assign(db.pairs[1]!,{recent:{week:12,month:18,today:2,tomorrow:1}});
   expect((await growthRoutes(env)).ranked[0]?.slug).toBe('grodno-varshava');

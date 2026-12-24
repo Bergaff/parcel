@@ -3687,10 +3687,15 @@ function googleTrends(stats) {
   } else box.append(el('p',{text:stats.terms?'Google не раскрыл запросы за период.':'Запросы временно недоступны.'}));
   box.append(el('h3',{text:'Какие заголовки проверить'}));
   for (const r of stats.suggestions || []) {
-    box.append(el('p',{},[el('a',{href:r.keys[1],text:r.keys[1].replace('https://pop-utka.app','')}),
+    box.append(el('p',{},[el('a',{href:r.keys[1],text:String(r.keys[1]).replace(/^https?:\/\/[^/]+/,'')}),
       ' · '+r.impressions+' показов, '+r.clicks+' кликов, позиция '+r.position.toFixed(1)+'. Проверьте, отражает ли заголовок запрос «'+r.keys[0]+'».']));
   }
-  if (!stats.suggestions?.length) box.append(el('p',{text:stats.suggestions?'Нет маршрутов с позицией 8–30, минимум 10 показами и CTR ниже 5%.':'Данные о маршрутах временно недоступны.'}));
+  // Порог показов считается от объёма данных окна, поэтому объяснение приходит
+  // с сервера: вписанное здесь «минимум 10 показов» при нашем трафике было
+  // недостижимо и выглядело как «всё хорошо», хотя зацепок просто не было.
+  if (!stats.suggestions?.length) box.append(el('p',{text:stats.suggestions
+    ? (stats.suggestionsNote || 'Нет страниц маршрутов с позицией 8–30 и CTR ниже 5% при текущем пороге показов.')
+    : 'Данные о маршрутах временно недоступны.'}));
   return box;
 }
 

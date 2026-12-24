@@ -330,6 +330,9 @@ function makeFetch(calls: string[]) {
             growth:[{day:'2026-09-28',report:'Сводка',top:[],empty:[],duplicates:[],analytics:{
               end:'2026-09-24',daily:[{keys:['2026-09-24'],impressions:41,clicks:2}],
               terms:[{keys:['попутка брест'],impressions:41,clicks:2,position:11}],suggestions:[],
+              // объяснение пустого блока приходит с сервера: порог показов
+              // считается от объёма данных окна
+              suggestionsNote:'Нет страниц маршрутов с позицией 8–30 и CTR ниже 5% при пороге 2 показов за 28 дней (всего показов на /r/* 4).',
             }}],
             google:{configured:true,sites:[],property:'',attempt:{result:'disabled'}},
             ai: {
@@ -1247,6 +1250,10 @@ describe('админка', () => {
     // нет в топе — прочерк и конкуренты
     expect(rows[1]?.textContent).toContain('попутка передача посылок');
     expect(rows[1]?.textContent).toContain('—');
+    // «Какие заголовки проверить»: пустой блок обязан объяснять причину
+    // текущими числами, а не вписанным в интерфейс недостижимым порогом
+    expect(text('admin-list')).toContain('при пороге 2 показов за 28 дней');
+    expect(text('admin-list')).not.toContain('минимум 10 показами');
     // корпуса: Common Crawl и Wayback
     expect(win.document.querySelector('#admin-list')?.textContent).toContain('CC-MAIN-2026-30: 12 стр.');
     expect(win.document.querySelector('#admin-list')?.textContent).toContain('Wayback: 3 стр.');

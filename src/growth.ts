@@ -8,14 +8,33 @@ import { SITE_VERSION } from './version';
 type Metric = { clicks: number; impressions: number; position: number };
 type Row = Metric & { keys: string[] };
 type Window = { startDate: string; endDate: string };
-type Search = { daily?: Row[]; terms?: Row[]; suggestions?: Row[]; current: Metric; previous: Metric; queries: string[]; pages: string[]; inspection?: string; routes?: Record<string,Metric> };
+type Search = { daily?: Row[]; terms?: Row[]; suggestions?: Row[]; suggestionsNote?: string | null; current: Metric; previous: Metric; queries: string[]; pages: string[]; inspection?: string; inspected?: Inspected; routes?: Record<string,Metric> };
+/** Один адрес, проверенный URL Inspection: вердикт (PASS/FAIL/NEUTRAL) и
+ *  человеческая формулировка состояния из Search Console. */
+type Inspected = { url: string; verdict: string; state: string };
+/** Накопленная проверка индекса: адрес → последний вердикт. */
+type Coverage = Record<string, { state: string; verdict: string; day: string }>;
 type Point = { date: string; value: number };
 type Indicators = { TOTAL_SHOWS?: Point[]; TOTAL_CLICKS?: Point[]; AVG_SHOW_POSITION?: Point[] };
 type Snapshot = {
   day: string; version: string; period: Window; google: Search | string; yandex: Search | string;
   top: string[]; empty: string[]; duplicates: string[]; active: number; boost: string[];
+  coverage?: { checked: number; indexed: number; problems: Array<[string, string]> };
 };
 const key = 'growth:history:v1';
+/** Накопленные вердикты индекса: по одной проверке в сутки, поэтому покрытие
+ *  собирается днями и живёт отдельно от снимков. */
+const indexKey = 'growth:index:v1';
+/** Сколько последних проверок индекса храним. */
+const COVERAGE_LIMIT = 300;
+/** Показов в окне должно быть не меньше этого числа, чтобы падение на 50%+
+ *  считалось событием, а не шумом. Ровно то, что обещает
+ *  docs/search-automation.md; раньше в коде стояло 100, и на нашем объёме
+ *  (61 → 10 показов за неделю, −84%) отчёт молчал. */
+const DROP_FLOOR = 20;
+/** Меньше этого числа показов за неделю CTR и среднюю позицию показываем с
+ *  оговоркой: 30% CTR на трёх кликах и десяти показах — шум, а не успех. */
+const SMALL_SAMPLE = 30;
 export async function growthHistory(env: Env): Promise<Snapshot[]> {
   return await env.KV.get<Snapshot[]>(key,'json') ?? [];
 }
@@ -23,9 +42,34 @@ export function periods(day: string) {
   const date = (ago: number) => new Date(Date.parse(day)-ago*86400000).toISOString().slice(0,10);
   return [{startDate:date(10),endDate:date(4)}, {startDate:date(17),endDate:date(11)}] as const;
 }
+/** Порог показов для отбора «что подтянуть». Считается от объёма данных окна:
+ *  1/40 всех показов, но не ниже 2 и не выше потолка (5 для запросов, 10 для
+ *  пар «запрос + страница»). Причина: при 128 показах за 28 дней ни один запрос
+ *  не набирает 10 показов, и блок рекомендаций был пуст ВСЕГДА — владелец
+ *  видел «Нет маршрутов с позицией 8–30, минимум 10 показами» и не получал ни
+ *  одной зацепки. На большом сайте порог упирается в потолок и ведёт себя как
+ *  раньше. */
+export function impressionFloor(total: number, cap: number): number {
+  return Math.max(2, Math.min(cap, Math.round(total / 40)));
+}
+
 export function opportunities(rows: Row[]) {
-  return rows.filter(r => r.impressions >= 5 && r.position >= 4 && r.position <= 20 && r.clicks/r.impressions < .08)
+  const floor = impressionFloor(rows.reduce((s,r)=>s+r.impressions,0), 5);
+  return rows.filter(r => r.impressions >= floor && r.position >= 4 && r.position <= 20 && r.clicks/r.impressions < .08)
     .sort((a,b) => b.impressions-a.impressions).slice(0,8).map(r => r.keys[0]!.slice(0,100));
+}
+
+/**
+ * Почему рекомендаций нет. Пустой блок «Какие заголовки проверить» владелец
+ * читал как «всё хорошо», хотя на деле фильтр был недостижим: при 128 показах
+ * за 28 дней ни одна страница не набирала 10 показов. Теперь вместо строки с
+ * жёстким порогом объясняем текущие числа.
+ */
+function emptyNote(rows: Row[], floor: number, total: number): string {
+  const best = [...rows].sort((a,b)=>b.impressions-a.impressions)[0];
+  return `Нет страниц маршрутов с позицией 8–30 и CTR ниже 5% при пороге ${floor} показов за 28 дней `
+    + `(всего показов на /r/* ${total}${best ? `, больше всего у «${best.keys[0]?.slice(0,60)}» — ${best.impressions}` : ''}). `
+    + 'Порог считается от объёма данных: 1/40 показов окна, не ниже 2 и не выше 10.';
 }
 async function request<T>(url: string, init: RequestInit): Promise<T> {
   const response = await fetch(url,{...init,signal:AbortSignal.timeout(9000),redirect:'manual'});
@@ -33,6 +77,14 @@ async function request<T>(url: string, init: RequestInit): Promise<T> {
   return response.json<T>();
 }
 const zero = {clicks:0, impressions:0, position:0};
+/** Origin сайта для фильтра адресов из Search Console: GSC отдаёт полные URL
+ *  страниц, и сравнение обязано идти с доменом из SITE_URL, а не с вписанным в
+ *  код. На проде это один и тот же адрес, но на тестовом домене или после
+ *  переезда старый фильтр молча обнулил бы все рекомендации. */
+function siteOrigin(env: Env): string {
+  const url = (env.SITE_URL || 'https://pop-utka.app').trim().replace(/\/+$/,'');
+  return /^https?:\/\//.test(url) ? url : 'https://'+url;
+}
 function googleFailure(error:unknown) {
   if (error instanceof Error) {
     if (/^HTTP (400|401)$/.test(error.message)) return 'срок доступа истёк или изменились ключи. Подключите Google заново';
@@ -42,6 +94,7 @@ function googleFailure(error:unknown) {
   return failure(error);
 }
 async function google(env: Env, windows: ReturnType<typeof periods>, inspect: string): Promise<Search|string> {
+  const origin = siteOrigin(env);
   const {GSC_CLIENT_ID:client_id,GSC_CLIENT_SECRET:client_secret} = env;
   if (!client_id || !client_secret) return 'нужен доступ Search Console';
   const account = await googleCredentials(env).catch(()=>undefined);
@@ -68,8 +121,10 @@ async function google(env: Env, windows: ReturnType<typeof periods>, inspect: st
     query(span(28),['query','page']).catch(()=>undefined),
   ]);
   const byShows = (a:Row,b:Row)=>b.impressions-a.impressions;
-  const suggestions = pairs?.filter(r=>r.keys[1]?.startsWith('https://pop-utka.app/r/') &&
-    r.impressions>=10 && r.position>=8 && r.position<=30 && r.clicks/r.impressions<.05)
+  const routePairs = pairs?.filter(r=>r.keys[1]?.startsWith(origin+'/r/')) ?? [];
+  const pairShows = routePairs.reduce((s,r)=>s+r.impressions,0);
+  const pairFloor = impressionFloor(pairShows, 10);
+  const suggestions = routePairs.filter(r=>r.impressions>=pairFloor && r.position>=8 && r.position<=30 && r.clicks/r.impressions<.05)
     .sort(byShows).slice(0,8);
   const pages = opportunities(p.map(r => ({...r,keys:[new URL(r.keys[0]!).pathname]})));
   const routes:Record<string,Metric> = {};
@@ -77,12 +132,22 @@ async function google(env: Env, windows: ReturnType<typeof periods>, inspect: st
     const slug = /^\/r\/([a-z0-9-]+)$/.exec(new URL(row.keys[0]!).pathname)?.[1];
     if (slug) routes[slug] = {clicks:row.clicks, impressions:row.impressions,position:row.position};
   }
-  const inspection = await request<{inspectionResult:{indexStatusResult?:{verdict?:string;coverageState?:string}}}>(
+  // Вердикт (PASS/FAIL/NEUTRAL) не зависит от языка ответа, поэтому покрытие
+  // считаем по нему, а человеку показываем русскую формулировку состояния.
+  const inspected: Inspected = await request<{inspectionResult:{indexStatusResult?:{verdict?:string;coverageState?:string}}}>(
     'https://searchconsole.googleapis.com/v1/urlInspection/index:inspect',{method:'POST',headers,
-      body:JSON.stringify({siteUrl,inspectionUrl:new URL(inspect,env.SITE_URL || 'https://pop-utka.app').href,languageCode:'ru-RU'})})
-    .then(d => d.inspectionResult.indexStatusResult?.coverageState || 'нет сведений').catch(() => 'ошибка проверки URL');
+      body:JSON.stringify({siteUrl,inspectionUrl:new URL(inspect,origin).href,languageCode:'ru-RU'})})
+    .then(d => ({url:inspect,verdict:d.inspectionResult.indexStatusResult?.verdict ?? '',
+      state:d.inspectionResult.indexStatusResult?.coverageState || 'нет сведений'}))
+    .catch(() => ({url:inspect,verdict:'',state:'ошибка проверки URL'}));
+  const inspection = inspected.state;
   if (env.DB) await setSetting(env,'gsc:last',JSON.stringify({at:new Date().toISOString(),property:siteUrl}));
-  return {daily,terms:terms?.sort(byShows).slice(0,30),suggestions,current:a[0] ?? zero,previous:b[0] ?? zero,queries:opportunities(q),pages,routes,inspection:inspect+' — '+inspection};
+  const suggestionsNote = !pairs || suggestions.length ? null : routePairs.length
+    ? emptyNote(routePairs, pairFloor, pairShows)
+    : 'Google вернул пары «запрос + страница», но ни одна страница не относится к маршрутам (/r/*) за 28 дней.';
+  return {daily,terms:terms?.sort(byShows).slice(0,30),suggestions,suggestionsNote,
+    current:a[0] ?? zero,previous:b[0] ?? zero,queries:opportunities(q),pages,routes,
+    inspection:inspect+' — '+inspection, inspected};
 }
 
 export function yaTotal(data: Indicators, window:Window):Metric {
@@ -125,24 +190,56 @@ export async function collectGrowth(env: Env) {
   const [audit,history] = await Promise.all([growthRoutes(env),growthHistory(env)]);
   if (!audit.ranked.length) throw new Error('Нет данных маршрутов');
   const top = audit.ranked.slice(0,6).map(r=>r.slug);
-  // После главной идём по стабильному списку адресов, независимо от рейтинга.
-  const urls = ['/',...audit.ranked.map(r=>'/r/'+r.slug).sort()];
+  // Адреса на проверку — по полезности, а не по алфавиту. Раньше список был
+  // «главная + все маршруты по алфавиту» и ротация шла сравнением строк:
+  // при 468 маршрутах полный обход занимал больше года, а страницы, которые
+  // реально дают показы, и новые разделы (/segodnya, /zavtra, /country/*) не
+  // проверялись вовсе. Теперь первыми идут главная и разделы, затем маршруты с
+  // главной и те, что давали показы в прошлом снимке, затем остальные.
+  const lastRoutes = history.find(h=>h.day!==day && typeof h.google==='object' && h.google.routes)?.google;
+  const shownSlugs = typeof lastRoutes==='object' && lastRoutes.routes
+    ? Object.entries(lastRoutes.routes).filter(([,m])=>m.impressions>0).sort((a,b)=>b[1].impressions-a[1].impressions).slice(0,20).map(([slug])=>slug)
+    : [];
+  const urls = [...new Set(['/','/segodnya','/zavtra','/routes','/gorod',
+    ...top.map(slug=>'/r/'+slug),
+    ...shownSlugs.map(slug=>'/r/'+slug),
+    ...audit.ranked.map(r=>'/r/'+r.slug).sort(),
+    ...audit.countries.map(slug=>'/country/'+slug)])];
   const last = history.find(h=>h.day!==day && typeof h.google==='object' && h.google.inspection)?.google;
   const previousUrl = typeof last==='object' ? last.inspection?.split(' — ')[0] : undefined;
-  const nextUrl = urls.find(url=>!previousUrl || url>previousUrl) ?? '/';
+  const at = previousUrl ? urls.indexOf(previousUrl) : -1;
+  const nextUrl = urls[(at+1)%urls.length] ?? '/';
   const [g,y] = await Promise.all([
     google(env,windows,nextUrl).catch(googleFailure),
     yandex(env,windows).catch(failure),
   ]);
-  const boost = typeof g === 'string' ? [] : audit.ranked.filter(r=>g.pages.includes('/r/'+r.slug) || g.suggestions?.some(x=>x.keys[1]==='https://pop-utka.app/r/'+r.slug)).map(r=>r.slug);
+  const origin = siteOrigin(env);
+  const boost = typeof g === 'string' ? [] : audit.ranked.filter(r=>g.pages.includes('/r/'+r.slug) || g.suggestions?.some(x=>x.keys[1]===origin+'/r/'+r.slug)).map(r=>r.slug);
   if (typeof g !== 'string') await env.KV.put('growth:boost',JSON.stringify(boost),{expirationTtl:172800});
   if (typeof g !== 'string' && g.routes) {
     // Храним только данные по ссылкам, для которых оцениваем изменение.
     const tracked = new Set([...audit.ranked.slice(0,100).map(r=>r.slug),...top,...history.slice(0,32).flatMap(s=>s.top)]);
     g.routes = Object.fromEntries(Object.entries(g.routes).filter(([slug])=>tracked.has(slug)));
   }
+  // Покрытие индекса копится сутками: одна проверка в день, но вердикты не
+  // теряются, поэтому в отчёте видно не последний адрес, а картину.
+  let coverage: Snapshot['coverage'];
+  if (typeof g === 'object' && g.inspected) {
+    const store = await env.KV.get<Coverage>(indexKey,'json').catch(()=>null) ?? {};
+    store[g.inspected.url] = {state:g.inspected.state,verdict:g.inspected.verdict,day};
+    const trimmed = Object.fromEntries(Object.entries(store)
+      .sort((a,b)=>b[1].day.localeCompare(a[1].day)).slice(0,COVERAGE_LIMIT));
+    await env.KV.put(indexKey,JSON.stringify(trimmed));
+    const values = Object.values(trimmed);
+    coverage = {
+      checked: values.length,
+      indexed: values.filter(v=>v.verdict==='PASS').length,
+      problems: Object.entries(trimmed).filter(([,v])=>v.verdict && v.verdict!=='PASS')
+        .slice(0,5).map(([url,v])=>[url,v.state] as [string,string]),
+    };
+  }
   const snapshot:Snapshot = {day,version:SITE_VERSION,period:windows[0],google:g,yandex:y,top,
-    empty:audit.empty,duplicates:audit.duplicates.slice(0,50),active:audit.ranked.length,boost};
+    empty:audit.empty,duplicates:audit.duplicates.slice(0,50),active:audit.ranked.length,boost,coverage};
   const log = [snapshot,...history.filter(s=>s.day!==day)].slice(0,90);
   await env.KV.put(key,JSON.stringify(log));
   return log;
@@ -152,14 +249,31 @@ export function growthReport(s:Snapshot, prev?:Snapshot, history:Snapshot[] = []
   for (const [name,data] of [['Google',s.google],['Яндекс',s.yandex]] as const) {
     if (typeof data === 'string') {lines.push(name+' — '+data);continue;}
     const {current:c,previous:p} = data;
-    lines.push(`${name} · показы ${p.impressions} → ${c.impressions}, клики ${p.clicks} → ${c.clicks}, CTR ${c.impressions ? (100*c.clicks/c.impressions).toFixed(1)+'%' : '—'}, позиция ${c.position ? c.position.toFixed(1) : '—'}`);
-    if (p.impressions>=100 && c.impressions<=p.impressions/2) lines.push('⚠ Показы упали минимум на 50%. Проверьте индексирование и доступность сайта.');
+    // 3 клика на 10 показах дают «CTR 30.0%» — формально верно, но в отчёте
+    // такая цифра читалась как успех. На малой базе CTR и средняя позиция
+    // шумят, поэтому помечаем их прямо в строке.
+    const noisy = c.impressions>0 && c.impressions<SMALL_SAMPLE ? `, на ${c.impressions} показах CTR и позиция не показательны` : '';
+    lines.push(`${name} · показы ${p.impressions} → ${c.impressions}, клики ${p.clicks} → ${c.clicks}, CTR ${c.impressions ? (100*c.clicks/c.impressions).toFixed(1)+'%' : '—'}, позиция ${c.position ? c.position.toFixed(1) : '—'}${noisy}`);
+    if (p.impressions>=DROP_FLOOR && c.impressions<=p.impressions/2) {
+      lines.push(`⚠ Показы упали на ${Math.round(100*(1-c.impressions/p.impressions))}% (${p.impressions} → ${c.impressions}). Проверьте индексирование и доступность сайта.`);
+    } else if (p.impressions>=5 && c.impressions===0) {
+      lines.push('⚠ Показов за неделю нет вовсе, хотя неделей раньше были. Похоже на недоступность сайта или выпадение из индекса — проверьте, что страницы отдают 200.');
+    }
+    if (p.impressions>=DROP_FLOOR && c.impressions>=DROP_FLOOR && p.position>0 && c.position>=p.position*1.5) {
+      lines.push(`⚠ Средняя позиция ухудшилась с ${p.position.toFixed(1)} до ${c.position.toFixed(1)}.`);
+    }
     if (data.queries.length) lines.push('Запросы для проверки: '+data.queries.slice(0,3).join(', '));
-    if (data.suggestions?.length) lines.push('Проверьте заголовки (28 дней): '+data.suggestions.slice(0,3).map(r=>r.keys[0]+' → '+r.keys[1]?.replace('https://pop-utka.app','')).join(', '));
+    if (data.suggestions?.length) lines.push('Проверьте заголовки (28 дней): '+data.suggestions.slice(0,3).map(r=>r.keys[0]+' → '+String(r.keys[1]).replace(/^https?:\/\/[^/]+/,'')).join(', '));
+    else if (data.suggestionsNote) lines.push('Заголовки: '+data.suggestionsNote);
     if (data.inspection) lines.push('Индекс Google: '+data.inspection);
   }
+  if (s.coverage) {
+    lines.push(`Индекс проверен по ${s.coverage.checked} адресам, проиндексировано ${s.coverage.indexed}.`
+      + (s.coverage.problems.length ? ' Проблемы: '+s.coverage.problems.map(([u,st])=>u+' — '+st).join('; ') : ''));
+  }
   lines.push(`Маршрутов с заявками: ${s.active}. Без прямых заявок: ${s.empty.length}. Возможных дублей: ${s.duplicates.length}.`);
-  if (s.duplicates.length) lines.push('Проверить: '+s.duplicates.slice(0,3).join(', '));
+  if (s.duplicates.length) lines.push('Проверить написание городов: '+s.duplicates.slice(0,3).join(', ')
+    + ' (страницы у таких написаний уже общие — заявки считаются вместе, но в объявлениях город стоит писать одинаково)');
   if (s.boost.length) lines.push('Приоритет ссылок: '+s.boost.join(', '));
   if (prev) {
     const added = s.top.filter(x=>!prev.top.includes(x));
