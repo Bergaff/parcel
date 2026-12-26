@@ -3556,6 +3556,7 @@ async function renderAdminSeo() {
     listEl.append(el('p',{class:'empty-note',text:'Временно недоступны разделы: '+data.warnings.join(', ')+'.'}));
   }
   const snapshots = data.growth || [];
+  if (data.yandexConfigured !== undefined) listEl.append(yandexCard(data,snapshots[0]?.yandex));
   const card = el('section', { class:'admin-card' }, [
     el('h3', { text:'Поиск и изменения сайта' }),
     el('p', {class:'empty-note',text:'Ежедневно, с задержкой данных в 4 дня. История за 90 запусков. Изменения трафика сами по себе не доказывают эффект обновления.'}),
@@ -3655,6 +3656,52 @@ async function renderAdminSeo() {
 }
 
 /** Кнопка «проверить»: ждём ответ (SerpApi может думать около минуты). */
+function yandexCard(data,saved) {
+  const box=el('section',{class:'admin-card'},[el('h3',{text:'Яндекс Вебмастер'})]);
+  if (!data.yandexConfigured) {
+    box.append(el('p',{text:'Сайт не видит YANDEX_WEBMASTER_TOKEN. Проверьте секрет в Production и опубликуйте изменения в Cloudflare Workers.'}));
+    return box;
+  }
+  const output=el('div');
+  const button=el('button',{class:'btn btn-line',text:'Проверить Яндекс',onclick:refresh});
+  box.append(output,button);
+  function show(check) {
+    const {result:r,period,checkedAt}=check;
+    output.replaceChildren(el('p',{class:'empty-note',text:'Проверка '+new Date(checkedAt).toLocaleString('ru-RU')}));
+    if (typeof r==='string') {
+      output.append(el('p',{text:r}));
+      return;
+    }
+    const m=r.current;
+    output.append(el('p',{text:'Подключён · '+period.startDate+' — '+period.endDate}),
+      el('p',{text:'Показы '+m.impressions+' · клики '+m.clicks+' · CTR '+(m.impressions?(100*m.clicks/m.impressions).toFixed(1)+'%':'—')+' · средняя позиция '+(m.position?m.position.toFixed(1):'—')}));
+    if (r.terms?.length) output.append(queryTable(r.terms));
+    else output.append(el('p',{text:r.termsError?'Список запросов недоступен. '+r.termsError:'За период нет поисковых фраз.'}));
+  }
+  async function refresh() {
+    button.disabled=true;
+    output.replaceChildren(el('p',{text:'Токен задан. Запрашиваю статистику Яндекса…'}));
+    try {
+      const res=await adminApi('/api/admin/seo/yandex',{method:'POST'});
+      const check=await res.json();
+      if (res.ok) show(check);
+      else output.replaceChildren(el('p',{text:check.error || 'Проверка недоступна.'}));
+    } catch { output.replaceChildren(el('p',{text:'Не удалось получить ответ сайта. Повторите проверку.'})); }
+    finally {button.disabled=false;}
+  }
+  const latest=data.yandexCheck || saved;
+  if (latest?.checkedAt) show(latest);
+  else void refresh();
+  return box;
+}
+
+function queryTable(terms) {
+  return el('div',{style:'overflow:auto'},[el('table',{class:'stats-table'},[
+      el('thead',{},[el('tr',{},['Запрос','Показы','Клики','CTR','Ср. позиция'].map(text=>el('th',{text})))]),
+      el('tbody',{},terms.map(r=>el('tr',{},[r.keys[0],r.impressions,r.clicks,r.impressions?(100*r.clicks/r.impressions).toFixed(1)+'%':'—',r.position?r.position.toFixed(1):'—'].map(text=>el('td',{text}))))),
+    ])]);
+}
+
 function googleTrends(stats) {
   const box = el('section',{class:'admin-card'},[el('h3',{text:'Google · динамика поиска'})]);
   if (stats.daily?.length) {
@@ -3680,10 +3727,7 @@ function googleTrends(stats) {
   } else box.append(el('p',{text:'Нет дневной статистики.'}));
   box.append(el('h3',{text:'Запросы Google · 28 дней'}));
   if (stats.terms?.length) {
-    box.append(el('div',{style:'overflow:auto'},[el('table',{class:'stats-table'},[
-      el('thead',{},[el('tr',{},['Запрос','Показы','Клики','CTR','Ср. позиция'].map(text=>el('th',{text})))]),
-      el('tbody',{},stats.terms.map(r=>el('tr',{},[r.keys[0],r.impressions,r.clicks,r.impressions?(100*r.clicks/r.impressions).toFixed(1)+'%':'—',r.position.toFixed(1)].map(text=>el('td',{text}))))),
-    ])]));
+    box.append(queryTable(stats.terms));
   } else box.append(el('p',{text:stats.terms?'Google не раскрыл запросы за период.':'Запросы временно недоступны.'}));
   box.append(el('h3',{text:'Какие заголовки проверить'}));
   for (const r of stats.suggestions || []) {

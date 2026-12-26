@@ -6,7 +6,7 @@ import { renderListingsCsv } from './listing-csv';
 import { restoreSeoTables, saveRouteDays, STALE_BOARD_DAYS, addReport, archiveExpired, autoPublishStats, clearRejected, countPending, createListing, createListingSafe, deleteListing, deleteListings, deleteMatchRun, deleteSetting, findDuplicate, listForDuplicateSweep, ensureChatLinksTable, findRelated, gatherWatchStats, getChatLinks, getSetting, isAdminOrigin, isHiddenRequestInput, lastAiRunAt, lastSerpCheckAt, listAiRuns, listDailyStats, listCarryStats, carryCategoryBoard, itemViewWindows, listMostViewed, listTopUsernames, listRejected, listSerpHistory, listSerpQueries, isPersonOrigin, listPending, loadStatsSnapshots, pruneDuplicatePending, pruneMatchRuns, pruneRejected, pruneStalePending, archiveFarDepartures, publicListing, relatedListings, getCounts, getListingById, bumpListingView, getMatchRun, listAdminBoard, listAllForExport, countFarDepartures, countStaleBoard, listForMatching, listMatchRuns, listListings, listSourceChats, resetForumStats, saveMatchRun, scrubContactUsernames, setListingPin, setSetting, updateListing, updateListingStatus, upsertChatLink } from './store';
 import { holdReasons } from './auto-publish';
 import type { SerpCheck } from './store';
-import { collectGrowth, growthHistory, growthReport } from './growth';
+import { checkYandex, collectGrowth, growthHistory, growthReport } from './growth';
 import { sendSeoReport } from './telegram';
 import { runAiVisibilityCheck, runSerpCheck, siteDomain } from './seo-watch';
 import { buildCarryHubPage, buildCarryPage, buildLlmsTxt, carryOgSpec, carryWordsFor } from './seo-carry';
@@ -1160,6 +1160,7 @@ app.get('/api/admin/seo', async (c) => {
     section('Сводки SEO', async () => {
       const log = await growthHistory(c.env);
       return log.map((s,i) => ({
+        yandex:i===0 ? {period:s.period,result:s.yandex,checkedAt:typeof s.yandex==='object'?s.yandex.checkedAt:undefined}:undefined,
         analytics:i===0 && typeof s.google==='object' ? {end:s.period.endDate,daily:s.google.daily,terms:s.google.terms,suggestions:s.google.suggestions,suggestionsNote:s.google.suggestionsNote}:undefined,
         day:s.day, report:growthReport(s,log[i+1],log),top:s.top, empty:s.empty,duplicates:s.duplicates,
       }));
@@ -1178,6 +1179,8 @@ app.get('/api/admin/seo', async (c) => {
   });
   return c.json({
     google, growth, warnings,
+    yandexConfigured:!!c.env.YANDEX_WEBMASTER_TOKEN?.trim(),
+    yandexCheck:await section('Яндекс Вебмастер',async()=>JSON.parse(await getSetting(c.env,'ya:check') || 'null'),null),
     domain: siteDomain(c.env.SITE_URL),
     ai: { runs: aiRuns, warning: await getSetting(c.env,'ai:warnings').catch(()=>null) },
     serp: {
@@ -1186,6 +1189,13 @@ app.get('/api/admin/seo', async (c) => {
       lastCheckAt: history[0]?.checkedAt ?? null,
     },
   });
+});
+
+app.post('/api/admin/seo/yandex', async c=>{
+  c.header('Cache-Control','no-store');
+  if (!c.env.YANDEX_WEBMASTER_TOKEN?.trim()) return c.json({error:'В рабочей версии нет YANDEX_WEBMASTER_TOKEN.'},400);
+  const check=await checkYandex(c.env);
+  return c.json(check);
 });
 
 app.post('/api/admin/seo/growth', async c => {

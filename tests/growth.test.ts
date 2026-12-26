@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import type { Env } from '../src/types';
-import { collectGrowth, growthReport, impressionFloor, periods, opportunities, yaTotal } from '../src/growth';
+import { checkYandex, collectGrowth, growthReport, impressionFloor, periods, opportunities, yaTotal } from '../src/growth';
 
 // Аудит маршрутов подменяем изменяемым объектом: разным тестам нужны разные
 // наборы адресов (ротация проверки индекса идёт по этому списку).
@@ -241,4 +241,23 @@ it('проверка индекса идёт по кругу полезных а
   expect(log2[0]!.coverage?.problems.map((p) => p[0])).toEqual(['/zavtra', '/segodnya']);
   audit.ranked = [{ slug: 'minsk-brest' }];
   audit.countries = [];
+});
+it('Вебмастер сохраняет общие показатели при ошибке списка фраз',async()=>{
+  const {env}=setup();
+  env.YANDEX_WEBMASTER_TOKEN=' OAuth example ';
+  vi.stubGlobal('fetch',async(url:string,init:RequestInit)=>{
+    expect(new Headers(init.headers).get('Authorization')).toBe('OAuth example');
+    if(url.endsWith('/user'))return Response.json({user_id:2});
+    if(url.includes('all/history'))return Response.json({indicators:{TOTAL_SHOWS:[{date:'2026-01-04',value:88}]}});
+    return new Response('private',{status:429});
+  });
+  const result=await checkYandex(env,periods('2026-01-08'));
+  expect(result.result).toMatchObject({current:{impressions:88},termsError:expect.stringContaining('429')});
+  expect(JSON.stringify(result)).not.toMatch(/example|private/);
+});
+it.each([401,403,404,429])('Вебмастер объясняет HTTP %i без текста ответа',async status=>{
+  vi.stubGlobal('fetch',async()=>new Response('private',{status}));
+  const {result}=await checkYandex(setup().env);
+  expect(result).toContain(String(status));
+  expect(result).not.toContain('private');
 });

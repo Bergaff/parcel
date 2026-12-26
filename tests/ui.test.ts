@@ -322,6 +322,10 @@ function makeFetch(calls: string[]) {
         return { body: { at: server.metrikaAt, periods: server.metrikaPeriods ?? {} } };
       }
       if (path === '/api/admin/google/status') return {body:{configured:true,sites:[],property:''}};
+      if (path === '/api/admin/seo/yandex' && method === 'POST') return {body:{
+        checkedAt:'2026-09-28T10:00:00Z',period:{startDate:'2026-09-18',endDate:'2026-09-24'},
+        result:{current:{impressions:127,clicks:6,position:4},terms:[]},
+      }};
       if (path === '/api/admin/seo') {
         if (server.seoUnavailable) return {status:503,body:{error:'unavailable'}};
         return {
@@ -334,6 +338,7 @@ function makeFetch(calls: string[]) {
               // считается от объёма данных окна
               suggestionsNote:'Нет страниц маршрутов с позицией 8–30 и CTR ниже 5% при пороге 2 показов за 28 дней (всего показов на /r/* 4).',
             }}],
+            yandexConfigured:true,
             google:{configured:true,sites:[],property:'',attempt:{result:'disabled'}},
             ai: {
               runs: [
@@ -1241,6 +1246,7 @@ describe('админка', () => {
     expect(text('admin-list')).toContain('выключен Google Search Console API');
     expect(text('admin-list')).toContain('Подключить Google Search Console');
     const rows = Array.from(win.document.querySelectorAll('#admin-list .stats-table tbody tr'));
+    expect(text('admin-list')).toContain('Показы 127 · клики 6');
     expect(text('admin-list')).toContain('Показы · 41');
     expect(rows.shift()?.textContent).toContain('попутка брест');
     expect(rows.length).toBe(2);

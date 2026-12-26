@@ -8,7 +8,7 @@ import { SITE_VERSION } from './version';
 type Metric = { clicks: number; impressions: number; position: number };
 type Row = Metric & { keys: string[] };
 type Window = { startDate: string; endDate: string };
-type Search = { daily?: Row[]; terms?: Row[]; suggestions?: Row[]; suggestionsNote?: string | null; current: Metric; previous: Metric; queries: string[]; pages: string[]; inspection?: string; inspected?: Inspected; routes?: Record<string,Metric> };
+type Search = { checkedAt?:string; termsError?:string; daily?: Row[]; terms?: Row[]; suggestions?: Row[]; suggestionsNote?: string | null; current: Metric; previous: Metric; queries: string[]; pages: string[]; inspection?: string; inspected?: Inspected; routes?: Record<string,Metric> };
 /** Один адрес, проверенный URL Inspection: вердикт (PASS/FAIL/NEUTRAL) и
  *  человеческая формулировка состояния из Search Console. */
 type Inspected = { url: string; verdict: string; state: string };
@@ -160,11 +160,13 @@ export function yaTotal(data: Indicators, window:Window):Metric {
   return {clicks,impressions,position};
 }
 async function yandex(env:Env, [a,b]:ReturnType<typeof periods>):Promise<Search|string> {
-  if (!env.YANDEX_WEBMASTER_TOKEN) return 'нужен доступ Вебмастера';
-  const headers = {Authorization:'OAuth '+env.YANDEX_WEBMASTER_TOKEN,Accept:'application/json'};
+  const token=env.YANDEX_WEBMASTER_TOKEN?.trim().replace(/^OAuth\s+/i,'');
+  if (!token) return 'нужен доступ Вебмастера';
+  const headers = {Authorization:'OAuth '+token,Accept:'application/json'};
   const base = 'https://api.webmaster.yandex.net/v4/user';
   const user = await request<{user_id:number}>(base,{headers});
-  const host = env.YANDEX_HOST_ID || 'https:pop-utka.app:443';
+  if (!user.user_id) return 'Вебмастер не вернул идентификатор пользователя';
+  const host = env.YANDEX_HOST_ID?.trim() || 'https:pop-utka.app:443';
   const url = base+'/'+user.user_id+'/hosts/'+encodeURIComponent(host)+'/search-queries/';
   const params = (w:Window) => {
     const q = new URLSearchParams({date_from:w.startDate+'T00:00:00+03:00',date_to:w.endDate+'T23:59:59+03:00'});
@@ -174,13 +176,35 @@ async function yandex(env:Env, [a,b]:ReturnType<typeof periods>):Promise<Search|
   type Popular = {queries?:{query_text:string;indicators:Record<string,number>}[]};
   const [history,popular] = await Promise.all([
     request<{indicators:Indicators}>(url+'all/history?'+params({...a,startDate:b.startDate}),{headers}),
-    request<Popular>(url+'popular?order_by=TOTAL_SHOWS&'+params(a),{headers}),
+    request<Popular>(url+'popular?order_by=TOTAL_SHOWS&limit=30&'+params(a),{headers}).catch(yandexError),
   ]);
-  const rows = (popular.queries ?? []).map(({query_text,indicators:i}) => ({
+  if (!history.indicators?.TOTAL_SHOWS?.some(p=>p.date.slice(0,10)>=a.startDate && p.date.slice(0,10)<=a.endDate))
+    return 'Вебмастер ответил, но за '+a.startDate+' — '+a.endDate+' пока нет данных о показах';
+  const rows = (typeof popular==='string' ? [] : popular.queries ?? []).map(({query_text,indicators:i={}}) => ({
     keys:[query_text], clicks:i.TOTAL_CLICKS ?? 0, impressions:i.TOTAL_SHOWS ?? 0, position:i.AVG_SHOW_POSITION ?? 0,
   }));
-  return {current:yaTotal(history.indicators,a),previous:yaTotal(history.indicators,b),queries:opportunities(rows),pages:[]};
+  return {terms:rows.slice(0,30),termsError:typeof popular==='string'?popular:undefined,current:yaTotal(history.indicators,a),previous:yaTotal(history.indicators,b),queries:opportunities(rows),pages:[]};
 }
+function yandexError(error:unknown) {
+  const code = error instanceof Error ? error.message : '';
+  switch(code) {
+    case 'HTTP 401': return 'Яндекс отклонил токен (401). Обновите YANDEX_WEBMASTER_TOKEN.';
+    case 'HTTP 403': return 'Яндекс отказал в доступе (403). Проверьте право webmaster:hostinfo и подтверждение сайта в этом аккаунте.';
+    case 'HTTP 404': return 'Ресурс не найден (404). Проверьте https://pop-utka.app/ в Вебмастере и YANDEX_HOST_ID.';
+    case 'HTTP 429': return 'Лимит Яндекса исчерпан (429). Повторите позже.';
+    default: return failure(error);
+  }
+}
+
+export async function checkYandex(env:Env,windows=periods(mskTodayIso())) {
+  const result=await yandex(env,windows).catch(yandexError);
+  const checkedAt=new Date().toISOString();
+  if (typeof result==='object') result.checkedAt=checkedAt;
+  const check={checkedAt,period:windows[0],result};
+  if (env.DB && env.YANDEX_WEBMASTER_TOKEN?.trim()) await setSetting(env,'ya:check',JSON.stringify(check)).catch(()=>undefined);
+  return check;
+}
+
 function failure(e:unknown) {
   return e instanceof Error && /^HTTP \d{3}$/.test(e.message) ? 'ошибка '+e.message : 'ошибка загрузки';
 }
@@ -211,7 +235,7 @@ export async function collectGrowth(env: Env) {
   const nextUrl = urls[(at+1)%urls.length] ?? '/';
   const [g,y] = await Promise.all([
     google(env,windows,nextUrl).catch(googleFailure),
-    yandex(env,windows).catch(failure),
+    checkYandex(env,windows).then(check=>check.result),
   ]);
   const origin = siteOrigin(env);
   const boost = typeof g === 'string' ? [] : audit.ranked.filter(r=>g.pages.includes('/r/'+r.slug) || g.suggestions?.some(x=>x.keys[1]===origin+'/r/'+r.slug)).map(r=>r.slug);
