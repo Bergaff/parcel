@@ -37,7 +37,9 @@ import {
   routeOgSpec, routePathFor,
 } from './seo-routes';
 import { buildHomePage, buildItemPage, buildNotFoundPage, buildStaticPage, buildStatsPage, buildMonthStatsPage, siteOrigin, STATIC_PAGES } from './pages';
-import { flushIndexNow, getIndexNowKey, KEY_LOCATION_PATH } from './indexnow';
+import { blogPage } from './blog';
+import { blogPaths, posts } from './blog-catalog';
+import { queuePaths, flushIndexNow, getIndexNowKey, KEY_LOCATION_PATH } from './indexnow';
 import { currentPeriod } from './format';
 import { aggregateDaily, listMonthStats, refreshStats, regenerateMonthSummary, statsPostText } from './stats';
 
@@ -687,6 +689,19 @@ app.get('/gorod/:slug', async (c) => {
    они отвечают на вопросы «как передать документы из Минска в Варшаву» и
    цитируют страницы с живыми цифрами и FAQ. Цифры — из D1, тексты не обещают
    того, чего в базе нет. */
+app.get('/blog/:slug?', async c=>{
+  const html=await blogPage(c.env,siteOrigin(c.env,c.req.url),c.req.param('slug'));
+  return html?c.html(html):c.notFound();
+});
+app.get('/og-blog/:slug',async c=>{
+  const post=posts.find(p=>p.slug===c.req.param('slug').replace(/\.png$/,''));
+  if (!post) return c.notFound();
+  try {
+    const png=await renderRouteOg({from:post.short,badge:post.category,meta:post.title,note:'Полезное'},c.env);
+    return new Response(png.buffer as ArrayBuffer,{headers:{'Content-Type':'image/png','Cache-Control':'public, max-age=86400'}});
+  } catch {return c.redirect('/og-cover.png');}
+});
+
 app.get('/peredat', async (c) => {
   const html = await buildCarryHubPage(c.env, siteOrigin(c.env, c.req.url));
   c.header('Cache-Control', 'public, max-age=0, s-maxage=1800');
@@ -744,7 +759,7 @@ app.get('/sitemap.xml', async (c) => {
 app.get('/sitemap-pages.xml', async (c) => {
   // страницы месяцев итогов появляются по одному на каждый месяц
   const months = await listMonthStats(c.env).catch(() => []);
-  const xml = buildPagesSitemap(siteOrigin(c.env, c.req.url), mskTodayIso(), months, carryPaths());
+  const xml = buildPagesSitemap(siteOrigin(c.env, c.req.url), mskTodayIso(), months, [...carryPaths(),...blogPaths]);
   return new Response(xml, {
     headers: { 'Content-Type': 'application/xml; charset=utf-8', 'Cache-Control': 'public, max-age=0, s-maxage=3600' },
   });
@@ -1161,7 +1176,7 @@ app.get('/api/admin/seo', async (c) => {
       const log = await growthHistory(c.env);
       return log.map((s,i) => ({
         yandex:i===0 ? {period:s.period,result:s.yandex,checkedAt:typeof s.yandex==='object'?s.yandex.checkedAt:undefined}:undefined,
-        analytics:i===0 && typeof s.google==='object' ? {end:s.period.endDate,daily:s.google.daily,terms:s.google.terms,suggestions:s.google.suggestions,suggestionsNote:s.google.suggestionsNote}:undefined,
+        analytics:i===0 && typeof s.google==='object' ? {end:s.period.endDate,articles:s.google.articles,daily:s.google.daily,terms:s.google.terms,suggestions:s.google.suggestions,suggestionsNote:s.google.suggestionsNote}:undefined,
         day:s.day, report:growthReport(s,log[i+1],log),top:s.top, empty:s.empty,duplicates:s.duplicates,
       }));
     }, []),
@@ -1947,6 +1962,14 @@ const worker = {
     }
     const res = await archiveExpired(env);
     console.log('archiveExpired:', JSON.stringify(res));
+
+    try {
+      const edition=posts.map(p=>p.slug+'@'+p.date).join(',');
+      if (await getSetting(env,'blog:edition')!==edition) {
+        await queuePaths(env,blogPaths);
+        await setSetting(env,'blog:edition',edition);
+      }
+    } catch {console.error('Не удалось поставить статьи в очередь IndexNow');}
 
     // IndexNow: доливает то, что не ушло за день (сеть, 5xx, пустые запросы)
     try {

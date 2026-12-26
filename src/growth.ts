@@ -1,3 +1,4 @@
+import { posts,blogPaths } from './blog-catalog';
 import { googleCredentials } from './google-console';
 import { setSetting } from './store';
 import type { Env } from './types';
@@ -8,7 +9,7 @@ import { SITE_VERSION } from './version';
 type Metric = { clicks: number; impressions: number; position: number };
 type Row = Metric & { keys: string[] };
 type Window = { startDate: string; endDate: string };
-type Search = { checkedAt?:string; termsError?:string; daily?: Row[]; terms?: Row[]; suggestions?: Row[]; suggestionsNote?: string | null; current: Metric; previous: Metric; queries: string[]; pages: string[]; inspection?: string; inspected?: Inspected; routes?: Record<string,Metric> };
+type Search = { articles?: {title:string;path:string;index?:string;windows:string[]}[]; checkedAt?:string; termsError?:string; daily?: Row[]; terms?: Row[]; suggestions?: Row[]; suggestionsNote?: string | null; current: Metric; previous: Metric; queries: string[]; pages: string[]; inspection?: string; inspected?: Inspected; routes?: Record<string,Metric> };
 /** Один адрес, проверенный URL Inspection: вердикт (PASS/FAIL/NEUTRAL) и
  *  человеческая формулировка состояния из Search Console. */
 type Inspected = { url: string; verdict: string; state: string };
@@ -106,16 +107,19 @@ async function google(env: Env, windows: ReturnType<typeof periods>, inspect: st
     body:new URLSearchParams({client_id:client_id.trim(),client_secret:client_secret.trim(),refresh_token,grant_type:'refresh_token'}).toString(),
   });
   const headers = {Authorization:'Bearer '+access_token,'Content-Type':'application/json'};
-  const query = async (window:Window,dimensions:string[]) => {
+  const query = async (window:Window,dimensions:string[],blog=false) => {
     const data = await request<{rows?: Row[]}>('https://searchconsole.googleapis.com/webmasters/v3/sites/'+encodeURIComponent(siteUrl)+'/searchAnalytics/query',{
-      method:'POST',headers,body:JSON.stringify({...window,dimensions,type:'web',rowLimit:1000,dataState:'final'}),
+      method:'POST',headers,body:JSON.stringify({...window,dimensions,
+        ...(blog?{dimensionFilterGroups:[{filters:[{dimension:'page',operator:'contains',expression:origin+'/blog/'}]}]}:{}),
+        type:'web',rowLimit:1000,dataState:'final'}),
     });
     return data.rows ?? [];
   };
   const [a,b,q,p] = await Promise.all([query(windows[0],[]),query(windows[1],[]),query(windows[0],['query']),query(windows[0],['page'])]);
   const ending = windows[0].endDate;
   const span = (days:number) => ({endDate:ending,startDate:new Date(Date.parse(ending)-(days-1)*86400000).toISOString().slice(0,10)});
-  const [daily,terms,pairs] = await Promise.all([
+  const [blogRows,daily,terms,pairs] = await Promise.all([
+    query(span(90),['page','date'],true).catch(()=>undefined),
     query(span(90),['date']).catch(()=>undefined),
     query(span(28),['query']).catch(()=>undefined),
     query(span(28),['query','page']).catch(()=>undefined),
@@ -145,7 +149,19 @@ async function google(env: Env, windows: ReturnType<typeof periods>, inspect: st
   const suggestionsNote = !pairs || suggestions.length ? null : routePairs.length
     ? emptyNote(routePairs, pairFloor, pairShows)
     : 'Google вернул пары «запрос + страница», но ни одна страница не относится к маршрутам (/r/*) за 28 дней.';
-  return {daily,terms:terms?.sort(byShows).slice(0,30),suggestions,suggestionsNote,
+  const articles=posts.map(({path,title,date})=>{
+    const rows=blogRows?.filter(r=>r.keys[0]===origin+path && r.keys[1] && r.keys[1]>=date);
+    const windows=[7,14,28,90].map(days=>{
+      const start=span(days).startDate;
+      const selected=rows?.filter(r=>r.keys[1]!>=start);
+      const label=days+' дн.'+(date>start && date<=ending?' (с публикации)':'');
+      if (ending<date) return days+' дн. — ждём данные';
+      if (!selected?.length) return label+(rows?' — нет строк':' — ошибка загрузки');
+      return label+' — показы '+selected.reduce((sum,r)=>sum+r.impressions,0)+', клики '+selected.reduce((sum,r)=>sum+r.clicks,0);
+    });
+    return {path,title,windows};
+  });
+  return {articles,daily,terms:terms?.sort(byShows).slice(0,30),suggestions,suggestionsNote,
     current:a[0] ?? zero,previous:b[0] ?? zero,queries:opportunities(q),pages,routes,
     inspection:inspect+' — '+inspection, inspected};
 }
@@ -224,7 +240,7 @@ export async function collectGrowth(env: Env) {
   const shownSlugs = typeof lastRoutes==='object' && lastRoutes.routes
     ? Object.entries(lastRoutes.routes).filter(([,m])=>m.impressions>0).sort((a,b)=>b[1].impressions-a[1].impressions).slice(0,20).map(([slug])=>slug)
     : [];
-  const urls = [...new Set(['/','/segodnya','/zavtra','/routes','/gorod',
+  const urls = [...new Set(['/','/segodnya','/zavtra','/routes','/gorod',...blogPaths,
     ...top.map(slug=>'/r/'+slug),
     ...shownSlugs.map(slug=>'/r/'+slug),
     ...audit.ranked.map(r=>'/r/'+r.slug).sort(),
@@ -232,7 +248,11 @@ export async function collectGrowth(env: Env) {
   const last = history.find(h=>h.day!==day && typeof h.google==='object' && h.google.inspection)?.google;
   const previousUrl = typeof last==='object' ? last.inspection?.split(' — ')[0] : undefined;
   const at = previousUrl ? urls.indexOf(previousUrl) : -1;
-  const nextUrl = urls[(at+1)%urls.length] ?? '/';
+  // Если обход уже ушёл в длинный список маршрутов, не ждём следующего круга.
+  const seen=new Set(history.map(h=>typeof h.google==='object'?h.google.inspected?.url:undefined));
+  const pending=previousUrl?.startsWith('/r/') && posts.some(p=>Date.parse(day)-Date.parse(p.date)<14*86400000 && p.date<=day)
+    ? blogPaths.find(path=>!seen.has(path)) : undefined;
+  const nextUrl = pending ?? urls[(at+1)%urls.length] ?? '/';
   const [g,y] = await Promise.all([
     google(env,windows,nextUrl).catch(googleFailure),
     checkYandex(env,windows).then(check=>check.result),
@@ -254,6 +274,10 @@ export async function collectGrowth(env: Env) {
     const trimmed = Object.fromEntries(Object.entries(store)
       .sort((a,b)=>b[1].day.localeCompare(a[1].day)).slice(0,COVERAGE_LIMIT));
     await env.KV.put(indexKey,JSON.stringify(trimmed));
+    for (const article of g.articles ?? []) {
+      const entry=trimmed[article.path];
+      if(entry) article.index=entry.day+' · '+entry.state;
+    }
     const values = Object.values(trimmed);
     coverage = {
       checked: values.length,

@@ -1,3 +1,4 @@
+import { posts } from './blog-catalog';
 /**
  * SEO-страницы: маршруты /r/:slug, города /gorod/:slug, каталог /routes
  * и карта сайта.
@@ -527,6 +528,7 @@ export function seoPageShell(opts: {
       <a href="/gorod">Города</a>
       <a href="/itogi">Итоги</a>
       <a href="/peredat">Что передают</a>
+      <a href="/blog">Полезное</a>
       <a href="https://t.me/parcel_info" target="_blank" rel="noopener">Канал</a>
       ${opts.botUsername ? '<a href="/bot">Бот</a>' : ''}
       <a href="/new" class="btn btn-ink nav-cta">+ разместить</a>
@@ -1171,6 +1173,7 @@ ${noteBlock}
 
     ${relatedHtml}
 
+    ${posts.filter(p=>p.route===r.slug).map(p=>`<p><a href="${p.path}">${escapeHtml(p.title)}</a></p>`).join('')}
     <p class="colophon">Не нашли рейс на нужную дату? Разместите просьбу — это бесплатно и занимает минуту: <a href="/new">форма на сайте</a> или бот в Telegram.</p>`;
 
   return seoPageShell({

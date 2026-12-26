@@ -261,3 +261,16 @@ it.each([401,403,404,429])('Вебмастер объясняет HTTP %i без
   expect(result).toContain(String(status));
   expect(result).not.toContain('private');
 });
+
+it('для статей различает окна и отсутствие строк',async()=>{
+  const {env}=setup();
+  env.YANDEX_WEBMASTER_TOKEN=undefined;
+  vi.useFakeTimers();vi.setSystemTime(new Date('2027-01-15T10:00:00Z'));
+  stubGoogle([['https://pop-utka.app/blog/cena','2026-12-30',12,6],['https://pop-utka.app/blog/cena','2027-01-10',3,5]],[]);
+  const g=(await collectGrowth(env))[0]!.google;
+  if (typeof g==='string') throw Error(g);
+  const windows=g.articles!.find(a=>a.path==='/blog/cena')!.windows;
+  expect(windows[0]).toContain('показы 3');
+  expect(windows[1]).toContain('показы 15');
+  expect(g.articles![0]!.windows[0]).toContain('нет строк');
+});

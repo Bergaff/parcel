@@ -55,7 +55,7 @@ describe('шапка: главная, витрина и 404 показывают
   it('«Что передают» видна на главной — именно её там не хватало', () => {
     expect(navLinks(read('index.html'))).toContainEqual(['/peredat', 'Что передают']);
     expect(navLinks(read('index.html')).map(([href]) => href)).toEqual([
-      '/', '/how', '/routes', '/gorod', '/itogi', '/peredat',
+      '/', '/how', '/routes', '/gorod', '/itogi', '/peredat', '/blog',
       'https://t.me/parcel_info', '/new',
     ]);
   });

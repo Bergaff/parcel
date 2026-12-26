@@ -432,6 +432,7 @@ export function pageKind(path: string): string {
   if (path === '/gorod' || path.startsWith('/gorod/')) return 'Города';
   if (path.startsWith('/item/')) return 'Карточки объявлений';
   if (path === '/itogi' || path.startsWith('/itogi/')) return 'Итоги';
+  if (path === '/blog' || path.startsWith('/blog/')) return 'Полезное';
   if (path === '/peredat' || path.startsWith('/peredat/')) return 'Что передают';
   if (path === '/new') return 'Форма подачи';
   return 'Прочее';
@@ -442,6 +443,7 @@ export function isTrackablePage(path: string): boolean {
   return path === '/' || path === '/routes' || path.startsWith('/r/')
     || path === '/gorod' || path.startsWith('/gorod/')
     || path.startsWith('/item/') || path === '/itogi' || path.startsWith('/itogi/')
+    || path === '/blog' || path.startsWith('/blog/')
     || path === '/peredat' || path.startsWith('/peredat/')
     || path === '/new' || path === '/how' || path === '/bot' || path === '/terms' || path === '/privacy';
 }

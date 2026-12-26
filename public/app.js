@@ -3729,6 +3729,13 @@ function googleTrends(stats) {
   if (stats.terms?.length) {
     box.append(queryTable(stats.terms));
   } else box.append(el('p',{text:stats.terms?'Google не раскрыл запросы за период.':'Запросы временно недоступны.'}));
+  if (stats.articles?.length) {
+    box.append(el('h3',{text:'Полезное · Google по статьям'}),el('p',{class:'empty-note',text:'Периоды заканчиваются '+stats.end+'. Отсутствие строки в выгрузке не означает ноль показов.'}));
+    for (const article of stats.articles) box.append(el('details',{class:'qa'},[
+      el('summary',{text:article.title}),el('p',{text:article.index || 'Проверка индекса в очереди'}),
+      ...article.windows.map(text=>el('p',{text})),el('p',{},[el('a',{href:article.path,text:'Открыть статью'})]),
+    ]));
+  }
   box.append(el('h3',{text:'Какие заголовки проверить'}));
   for (const r of stats.suggestions || []) {
     box.append(el('p',{},[el('a',{href:r.keys[1],text:String(r.keys[1]).replace(/^https?:\/\/[^/]+/,'')}),
