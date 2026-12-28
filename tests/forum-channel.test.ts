@@ -301,6 +301,62 @@ describe('/здесь — настройка комнат', () => {
   });
 });
 
+/* Комнаты стран: данные владельца 19.09.2026 — топ «прочего» во вкладке
+   «канал» почти целиком внутренние направления России (Москва ↔ Чебоксары 155
+   и 64, Йошкар-Ола ↔ Москва 96 и 39, Владивосток ↔ Уссурийск 38 и 38), дальше
+   Калининград ↔ Берлин (74 и 63) и Бишкек → Каракол (57). Числа в скобках —
+   публикации из того же отчёта. */
+describe('комната страны: внутренние направления и варианты написания', () => {
+  it('«Россия ↔ Россия» забирает из «прочего» внутренние направления', async () => {
+    await forumMessage('/здесь Россия ↔ Россия', 42, 77);
+    const c = JSON.parse(db.settings.get('forum_broadcast') ?? '{}');
+    expect(c.countries['россия|россия']).toBe(77);
+    const rooms = cfg({ countries: c.countries });
+    expect(forumThreadFor(rooms, 'Москва', 'Чебоксары')).toBe(77);      // 155
+    expect(forumThreadFor(rooms, 'Чебоксары', 'Москва')).toBe(77);      // 64
+    expect(forumThreadFor(rooms, 'Йошкар-ола', 'Москва')).toBe(77);     // 96
+    expect(forumThreadFor(rooms, 'Москва', 'Йошкар-ола')).toBe(77);     // 39
+    expect(forumThreadFor(rooms, 'Владивосток', 'Уссурийск')).toBe(77); // 38
+    expect(forumThreadFor(rooms, 'Уссурийск', 'Владивосток')).toBe(77); // 38
+    // Яльчиков в словаре комнат не было — направление уходило в «прочее» (43)
+    expect(forumThreadFor(rooms, 'Чебоксары', 'Яльчики')).toBe(77);
+    expect(forumThreadFor(rooms, 'Яльчики', 'Чебоксары')).toBe(77);
+    // чужие страны эта комната не забирает
+    expect(forumThreadFor(rooms, 'Калининград', 'Берлин')).toBe(99);
+    expect(forumThreadFor(rooms, 'Бишкек', 'Каракол')).toBe(99);
+  });
+
+  it('«Кыргызстан» приводится к словарной «Киргизии» и ловит Бишкек → Каракол', async () => {
+    await forumMessage('/здесь Кыргызстан ↔ Кыргызстан', 42, 88);
+    const c = JSON.parse(db.settings.get('forum_broadcast') ?? '{}');
+    expect(c.countries['киргизия|киргизия']).toBe(88);
+    // мёртвой комнаты из двух «городов» не появилось
+    expect(c.pairs).toEqual({});
+    const rooms = cfg({ countries: c.countries });
+    expect(forumThreadFor(rooms, 'Бишкек', 'Каракол')).toBe(88);        // 57
+    expect(forumThreadFor(rooms, 'Каракол', 'Бишкек')).toBe(88);
+    // словарное написание по-прежнему работает
+    expect(parseForumRouteLabel('Киргизия ↔ Киргизия')).toEqual({ country: 'киргизия|киргизия' });
+  });
+
+  it('«Белоруссия ↔ Польша» даёт тот же ключ, что «Беларусь ↔ Польша»', async () => {
+    await forumMessage('/здесь Белоруссия ↔ Польша', 42, 91);
+    const c = JSON.parse(db.settings.get('forum_broadcast') ?? '{}');
+    expect(c.countries['беларусь|польша']).toBe(91);
+    expect(forumThreadFor(cfg({ countries: c.countries }), 'Минск', 'Варшава')).toBe(91);
+    expect(forumThreadFor(cfg({ countries: c.countries }), 'Гомель', 'Белосток')).toBe(91);
+  });
+
+  it('одну страну бот не запоминает и подсказывает пару стран', async () => {
+    await forumMessage('/здесь Россия', 42, 77);
+    expect(db.settings.get('forum_broadcast')).toBeUndefined(); // комната не появилась
+    const reply = sent.find((m) => m.threadId === 77);
+    expect(reply?.text).toContain('Россия ↔ Россия');
+    expect(reply?.text).toContain('Польша ↔ Беларусь');
+    expect(reply?.text).toContain('прочее');
+  });
+});
+
 describe('выбор темы: точная пара → страны → город → прочее', () => {
   it('приоритеты правил', () => {
     const c = cfg({

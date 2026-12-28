@@ -28,9 +28,10 @@ async function api(path, options = {}) {
 /* ---------- мелкие помощники ---------- */
 
 /* Маршрут-цепочка (v0.4.55): «Минск-Брест-Белосток-Варшава» показывается как
-   «Минск … Варшава», все города — при наведении (title). Зеркало серверных
-   routeArrowHtml/routeText из src/ssr.ts — строки доски и карточка рисуются
-   одинаково и сервером, и клиентом. */
+   «Минск … Варшава», все города — при наведении (title), а на телефоне —
+   списком .r-via-chain (v0.4.105). Зеркало серверных routeArrowHtml/routeText
+   из src/ssr.ts — строки доски и карточка рисуются одинаково и сервером, и
+   клиентом. */
 function routeStops(l) {
   const stops = Array.isArray(l.stops) ? l.stops.filter((c) => typeof c === 'string' && c.trim()) : [];
   return stops.length >= 2 ? stops : [l.fromCity, l.toCity];
@@ -40,14 +41,18 @@ function routeText(l) {
 }
 function routeArrow(l) {
   const stops = routeStops(l);
-  return stops.length > 2
-    ? el('span', {
-      class: 'r-arrow r-via',
-      title: stops.join(' → '),
-      'aria-label': `через ${stops.slice(1, -1).join(', ')}`,
-      text: '…',
-    })
-    : el('span', { class: 'r-arrow', text: '→' });
+  if (stops.length <= 2) return el('span', { class: 'r-arrow', text: '→' });
+  const via = stops.slice(1, -1).join(', ');
+  // зеркало серверного routeArrowHtml: многоточие для наведения и тот же
+  // список городов рядом — его CSS показывает на телефоне, где наведения нет
+  return el('span', {
+    class: 'r-arrow r-via',
+    title: stops.join(' → '),
+    'aria-label': `через ${via}`,
+  }, [
+    el('span', { class: 'r-via-dots', text: '…' }),
+    el('span', { class: 'r-via-chain', text: `→ ${via} →` }),
+  ]);
 }
 
 function el(tag, attrs = {}, children = []) {

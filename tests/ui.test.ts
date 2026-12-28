@@ -668,11 +668,17 @@ describe('доска: строка объявления', () => {
     expect(cssSource).toMatch(/\.row-side \{[^}]*flex-wrap: wrap/);
   });
 
-  it('маршрут-цепочка: «Минск … Варшава», все города видны при наведении', () => {
+  it('маршрут-цепочка: «Минск … Варшава», города видны при наведении и на телефоне', () => {
     const row = rows()[1]!;
     const via = row.querySelector('.r-arrow.r-via') as HTMLElement | null;
     expect(via, 'многоточие вместо стрелки').not.toBeNull();
-    expect(via!.textContent).toBe('…');
+    expect(via!.querySelector('.r-via-dots')!.textContent).toBe('…');
+    // жалоба владельца 19.09.2026: на телефоне наведения нет и цепочку было
+    // не развернуть — промежуточные города лежат в разметке, CSS показывает их
+    expect(via!.querySelector('.r-via-chain')!.textContent).toBe('→ Брест →');
+    expect(cssSource).toMatch(/\.r-via-chain \{ display: none; \}/);
+    expect(cssSource).toContain('.r-arrow.r-via .r-via-dots { display: none; }');
+    expect(cssSource).toContain('.r-arrow.r-via .r-via-chain {');
     expect(via!.getAttribute('title')).toBe('Минск → Брест → Варшава');
     expect(via!.getAttribute('aria-label')).toBe('через Брест');
     const link = row.querySelector('a.row-link') as HTMLAnchorElement;

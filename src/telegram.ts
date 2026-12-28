@@ -1721,6 +1721,29 @@ export function forumRouteKey(from: string, to: string): string {
  * словаря витрины плюс всё, что знает словарь комнат. Без второй части
  * «Россия ↔ Турция» или «Беларусь ↔ Беларусь» не разобрались бы: Турции и
  * Китая в витрине нет, а комнаты под них создать можно. */
+/**
+ * Как страну могут написать в `/здесь`, и как она записана в словаре комнат.
+ * Словарь хранит «Киргизия», а в заявках и в разговоре — «Кыргызстан»: команда
+ * `/здесь Кыргызстан ↔ Кыргызстан` без приведения уходила в ветку «пара
+ * городов», бот отвечал «Готово», и комната не ловила ничего (Бишкек → Каракол,
+ * 57 публикаций в «прочее» в отчёте владельца 19.09.2026). То же с
+ * «Белоруссия» — так страну часто пишут по-русски, а в словаре «Беларусь».
+ */
+const COUNTRY_ALIASES: Record<string, string> = {
+  'кыргызстан': 'киргизия',
+  'киргизстан': 'киргизия',
+  'белоруссия': 'беларусь',
+};
+
+/** Название страны к словарному виду: «Кыргызстан» → «киргизия». */
+function canonCountry(name: string): string {
+  const lower = name.toLowerCase();
+  return COUNTRY_ALIASES[lower] ?? lower;
+}
+
+/** Названия стран, которые `/здесь` понимает как правило региона. Варианты
+ *  написания («Кыргызстан») сюда не дублируются: перед проверкой имя приводит
+ *  `canonCountry`, иначе один и тот же список пришлось бы держать в двух видах. */
 const COUNTRY_NAMES = new Set([
   ...Object.values(CITY_COUNTRY).map((v) => v.name.toLowerCase()),
   ...FORUM_COUNTRIES.map((c) => c.toLowerCase()),
@@ -1778,18 +1801,23 @@ export function parseForumRouteLabel(
     const i = s.lastIndexOf('-');
     parts = [s.slice(0, i), s.slice(i + 1)];
   } else {
-    // одиночное слово: город-хаб (страна без пары не имеет смысла)
+    // одиночное слово: город-хаб. Страну одну не запоминаем: правило региона —
+    // всегда пара стран, а «Россия ↔ Россия» это внутренние направления.
+    // Одиночную страну отвергаем, но подсказываем, как написать правильно:
+    // молчаливый «не понял» владелец читал как «команда не работает».
     const city = normalizeCity(s);
-    if (city && !COUNTRY_NAMES.has(city.toLowerCase())) return { city: city.toLowerCase() };
+    if (city && !COUNTRY_NAMES.has(canonCountry(city))) return { city: city.toLowerCase() };
     return null;
   }
   if (parts.length !== 2) return null;
   const from = normalizeCity(parts[0] ?? '');
   const to = normalizeCity(parts[1] ?? '');
   if (!from || !to) return null;
-  // обе части — страны: правило «страна ↔ страна» (регион-комната)
-  if (COUNTRY_NAMES.has(from.toLowerCase()) && COUNTRY_NAMES.has(to.toLowerCase())) {
-    return { country: countryPairKey(from, to) };
+  // обе части — страны: правило «страна ↔ страна» (регион-комната). Ключ
+  // собираем из словарных названий, иначе «Кыргызстан ↔ Кыргызстан» создал бы
+  // ключ, с которым не совпадёт ни одна заявка.
+  if (COUNTRY_NAMES.has(canonCountry(from)) && COUNTRY_NAMES.has(canonCountry(to))) {
+    return { country: countryPairKey(canonCountry(from), canonCountry(to)) };
   }
   return { pair: forumRouteKey(from, to) };
 }
@@ -1891,7 +1919,10 @@ async function cmdForumTopic(env: Env, msg: TgMessage, label: string): Promise<v
   }
   const parsed = parseForumRouteLabel(label);
   if (!parsed) {
-    await reply('Напишите направление и я запомню эту тему за ним: <code>/здесь Варшава → Минск</code>. Для темы-«комнаты» всего остального: <code>/здесь прочее</code>.');
+    // Подсказка обязана называть все три вида правил: раньше здесь была только
+    // пара городов, и про комнату страны («Россия ↔ Россия» — внутренние
+    // направления) владелец не узнал бы, а одиночную страну бот молча отвергает.
+    await reply('Напишите направление и я запомню эту тему за ним: <code>/здесь Варшава → Минск</code> (пара), <code>/здесь Польша ↔ Беларусь</code> (регион), <code>/здесь Россия ↔ Россия</code> (внутренние направления одной страны) или <code>/здесь Дубай</code> (город откуда/куда). Для темы-«комнаты» всего остального: <code>/здесь прочее</code>.');
     return;
   }
   const cfg = (await loadForumConfig(env)) ?? { chat: String(msg.chat.id), fallback: 1, pairs: {}, countries: {}, cities: {} };

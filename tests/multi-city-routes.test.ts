@@ -15,6 +15,8 @@
  *  - правка городов в админке схлопывает цепочку (она больше не правдива),
  *    правка прочих полей — бережёт.
  */
+import { readFileSync } from 'node:fs';
+
 import { describe, expect, it } from 'vitest';
 
 import type { Env, Listing, ListingInput } from '../src/types';
@@ -353,9 +355,25 @@ describe('отображение: «Минск … Варшава» с горо�
   it('строка доски: многоточие, title со всей цепочкой, aria-label тоже', () => {
     const html = renderRowHtml(ssrListing());
     expect(html).toContain('<span class="r-arrow r-via" title="Минск → Брест → Белосток → Варшава"');
-    expect(html).toContain('aria-label="через Брест, Белосток">…</span>');
+    expect(html).toContain('aria-label="через Брест, Белосток">');
     expect(html).toContain('aria-label="Минск → Брест → Белосток → Варшава: открыть объявление"');
     expect(html).not.toContain('<span class="r-arrow">→</span>');
+  });
+
+  it('промежуточные города лежат в разметке: на телефоне наведения нет', () => {
+    const html = renderRowHtml(ssrListing());
+    expect(html).toContain('<span class="r-via-dots">…</span>');
+    expect(html).toContain('<span class="r-via-chain">→ Брест, Белосток →</span>');
+    // CSS переключает вид по ширине экрана: на десктопе список скрыт
+    const css = readFileSync(new URL('../public/styles.css', import.meta.url), 'utf8');
+    expect(css).toMatch(/\.r-via-chain \{ display: none; \}/);
+    // а на телефоне скрыто многоточие и показан список — правила внутри блока ≤640px
+    expect(css).toContain(`@media (max-width: 640px) {
+  /* цепочка городов: многоточие прячем, промежуточные города показываем */
+  .r-arrow.r-via .r-via-dots { display: none; }
+  .r-arrow.r-via .r-via-chain {`);
+    // обычная пара городов по-прежнему без списка
+    expect(renderRowHtml(ssrListing({ stops: undefined }))).not.toContain('r-via-chain');
   });
 
   it('обычная пара — прежняя стрелка, никакого многоточия', () => {

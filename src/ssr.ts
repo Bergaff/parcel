@@ -110,12 +110,22 @@ export interface RowOptions {
 }
 
 /** «…» вместо стрелки у маршрута-цепочки (v0.4.55): при наведении видны все
- *  города (title), скринридеру — aria-label «через …». Обычная пара — прежняя стрелка. */
+ *  города (title), скринридеру — aria-label «через …». Обычная пара — прежняя стрелка.
+ *
+ *  Рядом с многоточием лежит тот же список промежуточных городов (v0.4.105):
+ *  на телефоне наведения нет, и «Минск … Варшава» было не развернуть — жалоба
+ *  владельца 19.09.2026 («… между городами на телефоне не посмотреть»). CSS
+ *  показывает на узких экранах список и прячет многоточие, на широких —
+ *  наоборот. Разметка одна и для серверных страниц без скрипта, и для доски. */
 function routeArrowHtml(l: Listing): string {
   const stops = routeStops(l);
   if (stops.length <= 2) return '<span class="r-arrow">→</span>';
+  const via = stops.slice(1, -1).map(escapeHtml).join(', ');
   return `<span class="r-arrow r-via" title="${escapeHtml(stops.join(' → '))}"`
-    + ` aria-label="через ${escapeHtml(stops.slice(1, -1).join(', '))}">…</span>`;
+    + ` aria-label="через ${via}">`
+    + `<span class="r-via-dots">…</span>`
+    + `<span class="r-via-chain">→ ${via} →</span>`
+    + `</span>`;
 }
 
 /** Маршрут текстом: цепочка — через все города, пара — «A → B». */
