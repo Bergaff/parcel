@@ -42,17 +42,25 @@ function routeText(l) {
 function routeArrow(l) {
   const stops = routeStops(l);
   if (stops.length <= 2) return el('span', { class: 'r-arrow', text: '→' });
-  const via = stops.slice(1, -1).join(', ');
-  // зеркало серверного routeArrowHtml: многоточие для наведения и тот же
-  // список городов рядом — его CSS показывает на телефоне, где наведения нет
+  // зеркало серверного routeArrowHtml: многоточие для наведения на десктопе и
+  // обычная стрелка для телефона, где наведения нет
   return el('span', {
     class: 'r-arrow r-via',
     title: stops.join(' → '),
-    'aria-label': `через ${via}`,
+    'aria-label': `через ${stops.slice(1, -1).join(', ')}`,
   }, [
     el('span', { class: 'r-via-dots', text: '…' }),
-    el('span', { class: 'r-via-chain', text: `→ ${via} →` }),
+    el('span', { class: 'r-via-arrow', text: '→' }),
   ]);
+}
+/* Промежуточные города цепочки отдельной строкой (видно только на телефоне).
+   Зеркало серверного routeViaNoteHtml: элемент вставляется ПОСЛЕДНИМ в строку
+   маршрута, чтобы flex-basis: 100% перенёс его на свою строку. */
+function routeViaNote(l) {
+  const stops = routeStops(l);
+  return stops.length > 2
+    ? el('span', { class: 'r-via-note', text: `через ${stops.slice(1, -1).join(', ')}` })
+    : null;
 }
 
 function el(tag, attrs = {}, children = []) {
@@ -488,6 +496,7 @@ function buildRow(l) {
         // дубль плашки типа для телефона: CSS показывает её в строке маршрута
         // на ≤640px, а плашку в правом столбце (.stamp-side) там прячет
         el('span', { class: `stamp stamp-${l.type} stamp-route`, text: l.type === 'offer' ? 'водитель везёт' : 'ищу передачу' }),
+        routeViaNote(l),
       ]),
       el('p', { class: 'desc', text: l.description }),
       el('div', { class: 'meta-line' }, [
@@ -898,6 +907,7 @@ function renderDetail(l, meta) {
         routeArrow(l),
         ' ',
         el('span', { class: 'r-to', text: l.toCity }),
+        routeViaNote(l),
       ]),
       el('span', { class: `stamp stamp-${l.type}`, text: l.type === 'offer' ? 'водитель везёт' : 'ищу передачу' }),
       ...(l.recurring ? [el('span', { class: 'stamp stamp-recur', text: 'регулярно' })] : []),
@@ -1354,6 +1364,8 @@ function adminCard(l, mode = 'pending') {
       l.hidden ? el('span', { class: 'stamp stamp-hidden', text: 'скрыта · только подбор' }) : null,
       l.pinnedUntil ? el('span', { class: 'stamp stamp-pinned', text: 'закреплено' }) : null,
       l.status === 'expired' ? el('span', { class: 'stamp stamp-expired', text: 'архив' }) : null,
+      // цепочка городов — последней: на телефоне она переносится на свою строку
+      routeViaNote(l),
     ].filter(Boolean)),
     el('div', { class: 'meta-line' }, [
       ...meta,

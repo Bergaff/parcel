@@ -360,20 +360,33 @@ describe('отображение: «Минск … Варшава» с горо�
     expect(html).not.toContain('<span class="r-arrow">→</span>');
   });
 
-  it('промежуточные города лежат в разметке: на телефоне наведения нет', () => {
+  it('на телефоне цепочка — отдельной строкой под маршрутом, а не в заголовке', () => {
     const html = renderRowHtml(ssrListing());
+    // десктоп: многоточие с подсказкой; телефон: обычная стрелка
     expect(html).toContain('<span class="r-via-dots">…</span>');
-    expect(html).toContain('<span class="r-via-chain">→ Брест, Белосток →</span>');
-    // CSS переключает вид по ширине экрана: на десктопе список скрыт
+    expect(html).toContain('<span class="r-via-arrow">→</span>');
+    // промежуточные города — отдельным элементом и ПОСЛЕДНИМ в строке маршрута:
+    // flex-basis: 100% переносит его на свою строку, плашки остаются на первой.
+    // Первая версия писала цепочку прямо между городами, и на пяти промежуточных
+    // («Гродно … Большая Берестовица, Россь, Волковыск, Зельва, Слоним … Минск»)
+    // заголовок на телефоне превращался в кашу — жалоба 29.12.2026.
+    const line = /<h3 class="route-line">([\s\S]*?)<\/h3>/.exec(html)![1]!;
+    expect(line).toContain('<span class="r-via-note">через Брест, Белосток</span>');
+    expect(line.trim().endsWith('<span class="r-via-note">через Брест, Белосток</span>')).toBe(true);
+
     const css = readFileSync(new URL('../public/styles.css', import.meta.url), 'utf8');
-    expect(css).toMatch(/\.r-via-chain \{ display: none; \}/);
-    // а на телефоне скрыто многоточие и показан список — правила внутри блока ≤640px
-    expect(css).toContain(`@media (max-width: 640px) {
-  /* цепочка городов: многоточие прячем, промежуточные города показываем */
-  .r-arrow.r-via .r-via-dots { display: none; }
-  .r-arrow.r-via .r-via-chain {`);
-    // обычная пара городов по-прежнему без списка
-    expect(renderRowHtml(ssrListing({ stops: undefined }))).not.toContain('r-via-chain');
+    // на десктопе стрелка и список скрыты — там работает многоточие с title
+    expect(css).toMatch(/\.r-via-arrow, \.r-via-note \{ display: none; \}/);
+    // на телефоне многоточие прячется, стрелка показывается, список уходит на свою строку
+    expect(css).toContain(`  .r-arrow.r-via .r-via-dots { display: none; }
+  .r-arrow.r-via .r-via-arrow { display: inline-flex; }
+  .r-via-note {
+    display: block;
+    flex-basis: 100%;`);
+    // обычная пара городов — без дополнительных элементов
+    const pair = renderRowHtml(ssrListing({ stops: undefined }));
+    expect(pair).not.toContain('r-via-note');
+    expect(pair).not.toContain('r-via-arrow');
   });
 
   it('обычная пара — прежняя стрелка, никакого многоточия', () => {
@@ -382,10 +395,13 @@ describe('отображение: «Минск … Варшава» с горо�
     expect(html).not.toContain('r-via');
   });
 
-  it('карточка: h1 с многоточием и наведением', () => {
+  it('карточка: h1 с многоточием и наведением, цепочка — последней в h1', () => {
     const html = renderDetailHtml(ssrListing(), { origin: 'https://pop-utka.app' });
     expect(html).toContain('r-arrow r-via');
     expect(html).toContain('title="Минск → Брест → Белосток → Варшава"');
+    // на телефоне та же отдельная строка: h1 карточки — тоже flex с переносом
+    const h1 = /<h1 class="d-route">([\s\S]*?)<\/h1>/.exec(html)![1]!;
+    expect(h1.trim().endsWith('<span class="r-via-note">через Брест, Белосток</span>')).toBe(true);
   });
 
   it('routeStops: нет stops — обычная пара (старые строки базы)', () => {

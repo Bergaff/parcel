@@ -673,12 +673,19 @@ describe('доска: строка объявления', () => {
     const via = row.querySelector('.r-arrow.r-via') as HTMLElement | null;
     expect(via, 'многоточие вместо стрелки').not.toBeNull();
     expect(via!.querySelector('.r-via-dots')!.textContent).toBe('…');
-    // жалоба владельца 19.09.2026: на телефоне наведения нет и цепочку было
-    // не развернуть — промежуточные города лежат в разметке, CSS показывает их
-    expect(via!.querySelector('.r-via-chain')!.textContent).toBe('→ Брест →');
-    expect(cssSource).toMatch(/\.r-via-chain \{ display: none; \}/);
+    // жалоба владельца 19.09.2026: на телефоне наведения нет и цепочку было не
+    // развернуть. Но вписанная в заголовок цепочка на пяти городах читалась как
+    // каша (жалоба 29.12.2026) — теперь на телефоне обычная стрелка, а города
+    // отдельной строкой под маршрутом, последним элементом строки
+    expect(via!.querySelector('.r-via-arrow')!.textContent).toBe('→');
+    const note = row.querySelector('.route-line .r-via-note') as HTMLElement | null;
+    expect(note, 'строка с промежуточными городами').not.toBeNull();
+    expect(note!.textContent).toBe('через Брест');
+    expect(row.querySelector('.route-line')!.lastElementChild).toBe(note);
+    expect(cssSource).toMatch(/\.r-via-arrow, \.r-via-note \{ display: none; \}/);
     expect(cssSource).toContain('.r-arrow.r-via .r-via-dots { display: none; }');
-    expect(cssSource).toContain('.r-arrow.r-via .r-via-chain {');
+    expect(cssSource).toContain('.r-arrow.r-via .r-via-arrow { display: inline-flex; }');
+    expect(cssSource).toMatch(/\.r-via-note \{[^}]*flex-basis: 100%/);
     expect(via!.getAttribute('title')).toBe('Минск → Брест → Варшава');
     expect(via!.getAttribute('aria-label')).toBe('через Брест');
     const link = row.querySelector('a.row-link') as HTMLAnchorElement;

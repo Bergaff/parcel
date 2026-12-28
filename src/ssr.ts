@@ -112,11 +112,15 @@ export interface RowOptions {
 /** «…» вместо стрелки у маршрута-цепочки (v0.4.55): при наведении видны все
  *  города (title), скринридеру — aria-label «через …». Обычная пара — прежняя стрелка.
  *
- *  Рядом с многоточием лежит тот же список промежуточных городов (v0.4.105):
- *  на телефоне наведения нет, и «Минск … Варшава» было не развернуть — жалоба
- *  владельца 19.09.2026 («… между городами на телефоне не посмотреть»). CSS
- *  показывает на узких экранах список и прячет многоточие, на широких —
- *  наоборот. Разметка одна и для серверных страниц без скрипта, и для доски. */
+ *  На телефоне наведения нет, и «Минск … Варшава» было не развернуть (жалоба
+ *  владельца 19.09.2026), поэтому в разметке рядом с многоточием лежит обычная
+ *  стрелка, а промежуточные города вынесены отдельной строкой ниже
+ *  (`routeViaNoteHtml`). CSS переключает вид по ширине экрана: на десктопе
+ *  «Гродно … Минск» с подсказкой, на телефоне «Гродно → Минск» и под ним
+ *  «через Большая Берестовица, Россь, …». Первый вариант вписывал цепочку
+ *  прямо в заголовок — на пяти городах получалась каша (жалоба на
+ *  /item/b8926a3e, 29.12.2026). Разметка одна и для серверных страниц без
+ *  скрипта, и для доски. */
 function routeArrowHtml(l: Listing): string {
   const stops = routeStops(l);
   if (stops.length <= 2) return '<span class="r-arrow">→</span>';
@@ -124,8 +128,17 @@ function routeArrowHtml(l: Listing): string {
   return `<span class="r-arrow r-via" title="${escapeHtml(stops.join(' → '))}"`
     + ` aria-label="через ${via}">`
     + `<span class="r-via-dots">…</span>`
-    + `<span class="r-via-chain">→ ${via} →</span>`
+    + `<span class="r-via-arrow">→</span>`
     + `</span>`;
+}
+
+/** Промежуточные города цепочки отдельной строкой — видно только на телефоне.
+ *  Элемент обязан быть последним в строке маршрута: `flex-basis: 100%`
+ *  переносит его на свою строку, а плашки типа остаются на первой. */
+function routeViaNoteHtml(l: Listing): string {
+  const stops = routeStops(l);
+  if (stops.length <= 2) return '';
+  return `<span class="r-via-note">через ${stops.slice(1, -1).map(escapeHtml).join(', ')}</span>`;
 }
 
 /** Маршрут текстом: цепочка — через все города, пара — «A → B». */
@@ -168,7 +181,7 @@ export function renderRowHtml(l: Listing, opts: RowOptions = {}): string {
   return `<article class="row">
   <a class="row-link" href="/item/${encodeURIComponent(l.id)}" aria-label="${escapeHtml(routeText(l))}: открыть объявление"></a>
   <div class="row-main">
-    <h3 class="route-line">${escapeHtml(l.fromCity)}${routeArrowHtml(l)}<span class="r-to">${escapeHtml(l.toCity)}</span><span class="stamp stamp-${l.type} stamp-route">${l.type === 'offer' ? 'водитель везёт' : 'ищу передачу'}</span></h3>
+    <h3 class="route-line">${escapeHtml(l.fromCity)}${routeArrowHtml(l)}<span class="r-to">${escapeHtml(l.toCity)}</span><span class="stamp stamp-${l.type} stamp-route">${l.type === 'offer' ? 'водитель везёт' : 'ищу передачу'}</span>${routeViaNoteHtml(l)}</h3>
     <p class="desc">${escapeHtml(l.description)}</p>
     <div class="meta-line">${meta}</div>
   </div>
@@ -247,7 +260,7 @@ export function renderDetailHtml(l: Listing, opts: DetailOptions): string {
 
   return `<nav class="crumbs" aria-label="Хлебные крошки">${crumbs}</nav>
 <div class="d-head">
-  <h1 class="d-route">${escapeHtml(l.fromCity)} ${routeArrowHtml(l)} ${escapeHtml(l.toCity)}</h1>
+  <h1 class="d-route">${escapeHtml(l.fromCity)} ${routeArrowHtml(l)} ${escapeHtml(l.toCity)}${routeViaNoteHtml(l)}</h1>
   <span class="stamp stamp-${l.type}">${l.type === 'offer' ? 'водитель везёт' : 'ищу передачу'}</span>
   ${l.recurring ? `<span class="stamp stamp-recur">регулярно</span>` : ''}
   ${archived ? '<span class="stamp stamp-expired">архив</span>' : ''}
