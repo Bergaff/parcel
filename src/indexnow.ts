@@ -8,11 +8,11 @@
  * сообщает поисковикам сразу.
  *
  * Устроено так, чтобы не тормозить запросы и не терять уведомления:
- *  1. любое изменение объявления кладёт URL в таблицу-очередь `indexnow_queue`
+ *  1. любое изменение объявления кладёт набор URL одной строкой в `indexnow_events`
  *     (чистая запись в D1, без сети — см. хуки в `src/store.ts`);
  *  2. обработчик `/api/*` после мутирующего запроса сливает очередь через
  *     `ctx.waitUntil` — ответ пользователю этого не ждёт;
- *  3. если сеть не ответила, URL возвращаются в очередь и уходят следующим
+ *  3. если сеть не ответила, URL остаются в очереди и уходят следующим
  *     разом (плюс ежедневный слив в cron);
  *  4. ключ IndexNow живёт в KV и отдаётся по `/indexnow-key.txt` — так его не
  *     нужно заводить руками в секретах.
@@ -46,13 +46,24 @@ const ENDPOINTS = [
 /** Сколько URL за один слив (лимит IndexNow — 10 000, нам столько не нужно). */
 const FLUSH_LIMIT = 500;
 
+const ready = new WeakSet<D1Database>();
 export async function ensureIndexNowTable(env: Env): Promise<void> {
-  await env.DB.prepare(
-    `CREATE TABLE IF NOT EXISTS indexnow_queue (
+  const db = env.DB;
+  if (ready.has(db)) return;
+  // D1 batch атомарен. Переносим старые URL, в том числе оставшиеся при
+  // постепенной смене версий. Новые события получают неповторяющийся id.
+  await db.batch([
+    db.prepare(`CREATE TABLE IF NOT EXISTS indexnow_queue (
        path TEXT PRIMARY KEY,
        queued_at TEXT NOT NULL
-     ) WITHOUT ROWID`
-  ).run();
+     ) WITHOUT ROWID`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS indexnow_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, paths TEXT NOT NULL)`),
+    db.prepare(`INSERT INTO indexnow_events(paths)
+      SELECT json_array(path) FROM indexnow_queue ORDER BY queued_at`),
+    db.prepare('DELETE FROM indexnow_queue'),
+  ]);
+  ready.add(db);
 }
 
 /** 32 шестнадцатеричных символа — формат ключа IndexNow. */
@@ -100,32 +111,16 @@ export function boardPaths(): string[] {
   return carryPaths();
 }
 
-/** Положить адреса в очередь. Дубли гасятся первичным ключом. */
+/** Одна публикация — одна запись, независимо от числа рубрик. */
 export async function queuePaths(env: Env, paths: string[]): Promise<number> {
-  const unique = [...new Set(paths.map((p) => p.trim()).filter(Boolean))];
-  if (unique.length === 0) return 0;
+  const unique = [...new Set(paths.map(p=>p.trim()).filter(Boolean))];
+  if (!unique.length) return 0;
   await ensureIndexNowTable(env);
-  const now = new Date().toISOString();
-  await env.DB.batch(unique.map((p) =>
-    env.DB.prepare(
-      'INSERT OR IGNORE INTO indexnow_queue (path, queued_at) VALUES (?, ?)'
-    ).bind(p, now)
-  ));
+  for (let i=0;i<unique.length;i+=FLUSH_LIMIT) {
+    await env.DB.prepare('INSERT INTO indexnow_events(paths) VALUES (?)')
+      .bind(JSON.stringify(unique.slice(i,i+FLUSH_LIMIT))).run();
+  }
   return unique.length;
-}
-
-/** Взять очередь на слив: читаем и сразу удаляем, чтобы не слать дважды. */
-export async function takeQueuedPaths(env: Env, limit = FLUSH_LIMIT): Promise<string[]> {
-  await ensureIndexNowTable(env);
-  const res = await env.DB.prepare(
-    'SELECT path FROM indexnow_queue ORDER BY queued_at LIMIT ?'
-  ).bind(Math.max(1, Math.floor(limit))).all();
-  const paths = ((res.results ?? []) as unknown as Array<{ path: string }>).map((r) => String(r.path));
-  if (paths.length === 0) return [];
-  await env.DB.batch(paths.map((p) =>
-    env.DB.prepare('DELETE FROM indexnow_queue WHERE path = ?').bind(p)
-  ));
-  return paths;
 }
 
 /** Тело запроса к IndexNow. */
@@ -138,7 +133,7 @@ export function submitBody(host: string, key: string, keyLocation: string, paths
   });
 }
 
-/** Один слив очереди. Вернулось false — адреса вернутся в очередь. */
+/** Один слив очереди. Вернулось false — адреса останутся в очереди. */
 export async function submitPaths(
   env: Env,
   origin: string,
@@ -176,15 +171,32 @@ export async function flushIndexNow(
   origin = env.SITE_URL?.trim() || ORIGIN_FALLBACK,
   fetchImpl: FetchLike = fetch
 ): Promise<number> {
-  const paths = await takeQueuedPaths(env);
-  if (paths.length === 0) return 0;
-  const res = await submitPaths(env, origin, paths, fetchImpl);
+  const pauseKey='indexnow:retry-after';
+
+  await ensureIndexNowTable(env);
+  const rows=await env.DB.prepare('SELECT id, paths FROM indexnow_events ORDER BY id LIMIT 100')
+    .all<{id:number;paths:string}>();
+  if (!rows.results?.length || Number(await env.KV.get(pauseKey).catch(()=>null))>Date.now()) return 0;
+  const unique=new Set<string>();
+  let through=0;
+  for (const row of rows.results ?? []) {
+    const urls=JSON.parse(row.paths) as string[];
+    if (unique.size+urls.length>FLUSH_LIMIT) break;
+    for (const url of urls) unique.add(url);
+    through=row.id;
+  }
+  if (!through) return 0;
+  const res=await submitPaths(env,origin,[...unique],fetchImpl);
   if (!res.ok) {
-    // не ушло — возвращаем в очередь, следующий запрос или cron повторит
-    await queuePaths(env, paths).catch(() => undefined);
+    // Не удаляем и не вставляем заново при каждой доставке из Telegram.
+    const delay=res.status===429 ? 1800 : 300;
+    await env.KV.put(pauseKey,String(Date.now()+delay*1000),{expirationTtl:delay}).catch(()=>undefined);
+    console.warn('IndexNow: отложена отправка',res.status,unique.size);
     return 0;
   }
-  return paths.length;
+  // Новая правка той же страницы во время fetch получает больший id.
+  await env.DB.prepare('DELETE FROM indexnow_events WHERE id <= ?').bind(through).run();
+  return unique.size;
 }
 
 /**

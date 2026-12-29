@@ -824,3 +824,16 @@ it('свежие маршруты на главной, статистика и �
   expect((await growthRoutes(env)).empty).toContain('varshava-lvov');
   expect(await buildRoutesSitemap(env,ORIGIN)).not.toContain('/r/varshava-lvov');
 });
+
+it('после холодного старта берёт свежий снимок направлений с узла Cloudflare',async()=>{
+  const put=vi.fn();
+  const match=vi.fn(async()=>Response.json({pairs:[{fromCity:'Минск',toCity:'Брест',active:77,total:77,lastmod:'2026-12-29'}],cities:[],at:Date.now()}));
+  vi.stubGlobal('caches',{default:{match,put}});
+  try {
+    clearRouteIndexCache();
+    const audit=await growthRoutes({SITE_URL:ORIGIN} as Env);
+    expect(audit.ranked[0]?.pair?.active).toBe(77);
+    expect(match).toHaveBeenCalledOnce();
+    expect(put).not.toHaveBeenCalled();
+  } finally {vi.unstubAllGlobals();clearRouteIndexCache();}
+});

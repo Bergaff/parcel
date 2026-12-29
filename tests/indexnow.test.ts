@@ -10,7 +10,7 @@ import type { Env } from '../src/types';
 import { createListing, updateListing, updateListingStatus } from '../src/store';
 import {
   boardPaths, flushIndexNow, generateKey, getIndexNowKey, KEY_LOCATION_PATH, listingPaths,
-  queueListingChange, queuePaths, submitBody, submitPaths, takeQueuedPaths, type FetchLike,
+  queueListingChange, queuePaths, submitBody, submitPaths, type FetchLike,
 } from '../src/indexnow';
 
 interface Sent { endpoint: string; body: string }
@@ -33,18 +33,14 @@ function fakeEnv(opts: {
     const stmt = {
       bind(...p: unknown[]) { params.push(...p); return stmt; },
       async run() {
-        if (/INSERT OR IGNORE INTO indexnow_queue/.test(sql)) {
-          const path = String(params[0]);
-          if (!queue.has(path)) queue.set(path, String(params[1]));
-        } else if (/DELETE FROM indexnow_queue/.test(sql)) {
-          queue.delete(String(params[0]));
-        }
+        if (sql.startsWith('INSERT INTO indexnow_events(paths) VALUES')) {
+          for(const path of JSON.parse(String(params[0]))) queue.set(path,'1');
+        } else if (sql.startsWith('DELETE FROM indexnow_events')) queue.clear();
         return { meta: { changes: 1 } };
       },
       async all() {
-        if (/SELECT path FROM indexnow_queue/.test(sql)) {
-          const limit = Number(params[0] ?? 500);
-          return { results: [...queue.keys()].slice(0, limit).map((path) => ({ path })) };
+        if (sql.startsWith('SELECT id, paths FROM indexnow_events')) {
+          return {results:queue.size?[{id:1,paths:JSON.stringify([...queue.keys()])}]:[]};
         }
         return { results: [] };
       },
@@ -189,9 +185,9 @@ describe('очередь', () => {
   it('забор очищает очередь — дважды одно и то же не шлём', async () => {
     const { env, queue } = fakeEnv();
     await queuePaths(env, ['/item/1']);
-    expect(await takeQueuedPaths(env)).toEqual(['/item/1']);
+    expect(await flushIndexNow(env,undefined,async()=>({status:200}))).toBe(1);
     expect(queue.size).toBe(0);
-    expect(await takeQueuedPaths(env)).toEqual([]);
+    expect(await flushIndexNow(env,undefined,async()=>({status:200}))).toBe(0);
   });
 
   it('объявление по id: города берём из строки', async () => {

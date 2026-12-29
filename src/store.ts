@@ -1639,6 +1639,10 @@ export function ensureSearchColumns(env: Env): Promise<void> {
       for (const col of STOPS_COLUMNS) {
         if (!names.has(col)) await env.DB.prepare(`ALTER TABLE listings ADD COLUMN ${col} TEXT`).run();
       }
+      // Все новые заявки уже записываются с *_lc. Проверка NULL без
+      // индекса по description_lc обходила всю базу на каждом холодном старте.
+      const marker='schema:search-lc:v1';
+      if (LC_COLUMNS.every(col=>names.has(col)) && await getSetting(env,marker)==='done') return;
       await env.DB.prepare(
         `CREATE INDEX IF NOT EXISTS idx_listings_from_lc ON listings(from_city_lc)`
       ).run();
@@ -1652,6 +1656,7 @@ export function ensureSearchColumns(env: Env): Promise<void> {
            description_lc = ${sqlLowerCyr(`COALESCE(description, '')`)}
          WHERE from_city_lc IS NULL OR to_city_lc IS NULL OR description_lc IS NULL`
       ).run();
+      await setSetting(env,marker,'done');
     })();
     searchColumnsReady.catch(() => { searchColumnsReady = null; });
   }

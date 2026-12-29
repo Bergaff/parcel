@@ -20,7 +20,7 @@ import {
 interface Call { sql: string; params: unknown[] }
 
 /** Подделка D1: запоминает SQL и параметры, строк не возвращает. */
-function fakeDb(opts: { columns?: string[] } = {}) {
+function fakeDb(opts: { filled?: boolean; columns?: string[] } = {}) {
   const columns = opts.columns ?? ['id', 'type', 'from_city', 'to_city', 'description', 'status'];
   const calls: Call[] = [];
   const make = (sql: string) => {
@@ -37,7 +37,7 @@ function fakeDb(opts: { columns?: string[] } = {}) {
         return { results: [] };
       },
       async run() { return { meta: { changes: 1 } }; },
-      async first() { return null; },
+      async first() { return opts.filled && sql.includes("SELECT value FROM settings") ? {value:"done"} : null; },
     };
     return stmt;
   };
@@ -492,4 +492,11 @@ describe('закрепления и поиск по контактам (адми
     await listAdminBoard(env, 200);
     expect(calls.some((c) => c.sql.includes('LIKE'))).toBe(false);
   });
+});
+
+it('после заполнения поисковых полей холодный старт не сканирует listings',async()=>{
+  const {env,calls}=fakeDb({filled:true,columns:['from_city_lc','to_city_lc','description_lc','stops','route_lc','from_stops_lc','to_stops_lc']});
+  await ensureSearchColumns(env);
+  expect(calls.some(c=>c.sql.includes('SELECT value FROM settings'))).toBe(true);
+  expect(calls.some(c=>c.sql.includes('UPDATE listings'))).toBe(false);
 });

@@ -713,6 +713,31 @@ async function cityListings(env: Env, spellings: string[], field: 'from' | 'to',
     .slice(0, perPage);
 }
 
+// Один снимок на узел Cloudflare для всех холодных стартов. Только открытые
+// агрегаты, без контактных данных. Возраст считаем с момента чтения D1.
+async function routeStats(env:Env,force:boolean) {
+  type Stats={pairs:RoutePair[];cities:CityStat[];at:number};
+  const cache=typeof caches==='undefined'?null:(caches as unknown as {default:Cache}).default;
+  const key=cache && env.SITE_URL?.startsWith('https://')
+    ? new Request(new URL('/__cache/route-stats-v1',env.SITE_URL)) : null;
+  if (key && !force) {
+    try {
+      const cached=await cache!.match(key);
+      const data=await cached?.json<Stats>();
+      if (data && Array.isArray(data.pairs) && Array.isArray(data.cities) &&
+          Date.now()-data.at<INDEX_TTL) return data;
+    } catch { /* читаем из базы */ }
+  }
+  const [pairs,cities]=await Promise.all([listRoutePairs(env,1000),listCityStats(env,1000)]);
+  const data={pairs,cities,at:Date.now()};
+  if(key && pairs.length) {
+    try {
+      await cache!.put(key,Response.json(data,{headers:{'Cache-Control':'public, max-age=600'}}));
+    } catch { /* кэш необязателен */ }
+  }
+  return data;
+}
+
 async function routeIndex(env: Env, force = false): Promise<RouteIndex> {
   if (!force && indexCache && Date.now() - indexCache.at < INDEX_TTL) return indexCache;
 
@@ -735,10 +760,11 @@ async function routeIndex(env: Env, force = false): Promise<RouteIndex> {
   // 2) живые пары из базы — только те, которых нет в витрине
   let pairs: RoutePair[] = [];
   let cities: CityStat[] = [];
+  let at=Date.now();
   try {
     // покрытие /r/* и /gorod/* (рычаг роста №3): берём максимум, что даёт база
     // — 1000 пар и 1000 городов; страницы живые, кэш индекса держит 10 минут
-    [pairs, cities] = await Promise.all([listRoutePairs(env, 1000), listCityStats(env, 1000)]);
+    ({pairs,cities,at}=await routeStats(env,force));
   } catch (e) {
     console.error('route index: база недоступна', e);
   }
@@ -799,7 +825,7 @@ async function routeIndex(env: Env, force = false): Promise<RouteIndex> {
     entry.priority = p.active + Math.min(10, fresh?.week ?? 0) +
       Math.min(10, (fresh?.today ?? 0) + (fresh?.tomorrow ?? 0)) + (boost.has(entry.slug) ? 5 : 0);
   }
-  indexCache = { bySlug, byPair, aliasBySlug, cityBySlug, pairs, cities, at: Date.now() };
+  indexCache = { bySlug, byPair, aliasBySlug, cityBySlug, pairs, cities, at };
   return indexCache;
 }
 

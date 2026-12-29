@@ -530,3 +530,35 @@ describe.skipIf(!Sqlite)('просмотр карточки сообщает, п
     expect((await trackItemView(env, { listingId: 'l9', ip: '9.9.9.8', ua: BOT })).counted).toBe(false);
   });
 });
+
+describe.skipIf(!Sqlite)('стоимость очереди IndexNow на SQLite',()=>{
+  it('сохраняет старые адреса, не переписывает очередь при сбое и не теряет параллельную правку',async()=>{
+    const {queuePaths,flushIndexNow,boardPaths,listingPaths,ensureIndexNowTable}=await import('../src/indexnow');
+    const {db,env,calls,written}=await boot();
+    db.exec("CREATE TABLE IF NOT EXISTS indexnow_queue(path TEXT PRIMARY KEY,queued_at TEXT NOT NULL) WITHOUT ROWID;INSERT INTO indexnow_queue VALUES('/old','2026-01-01')");
+    await ensureIndexNowTable(env);
+    const paths=[...listingPaths('test','Минск','Брест'),...boardPaths()];
+    expect(paths.length).toBe(17);
+    calls.length=0;
+    await queuePaths(env,paths);
+    expect(written()).toBe(1);
+    calls.length=0;
+    let attempts=0;
+    const fail=async()=>{attempts++;return {status:429}};
+    for(let i=0;i<100;i++) await flushIndexNow(env,undefined,fail);
+    expect(attempts).toBe(1);
+    expect(written()).toBe(0);
+    await env.KV.put('indexnow:retry-after','0');
+    expect(await flushIndexNow(env,undefined,async(_,init)=>{
+      expect(JSON.parse(init.body).urlList).toEqual(['/old',...paths].map(p=>'https://pop-utka.app'+p));
+      await queuePaths(env,paths);
+      return {status:202};
+    })).toBe(18);
+    expect(await flushIndexNow(env,undefined,async()=>({status:200}))).toBe(17);
+    expect(await flushIndexNow(env,undefined,async()=>({status:200}))).toBe(0);
+    calls.length=0;
+    await queuePaths(env,paths);
+    await flushIndexNow(env,undefined,async()=>({status:200}));
+    expect(written()).toBe(2);
+  });
+});
