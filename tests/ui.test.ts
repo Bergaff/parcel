@@ -338,6 +338,8 @@ function makeFetch(calls: string[]) {
               // считается от объёма данных окна
               suggestionsNote:'Нет страниц маршрутов с позицией 8–30 и CTR ниже 5% при пороге 2 показов за 28 дней (всего показов на /r/* 4).',
             }}],
+            checks:{'/blog/cena':{day:'2026-12-30',state:'URL неизвестен Google',crawl:'2026-12-26T23:00:00Z'}},
+            traffic:[{title:'Цена передачи',views:23,visitors:11}],missing:[{path:'/r/old-path',hits:2,bots:1,internal:1}],
             yandexConfigured:true,
             google:{configured:true,sites:[],property:'',attempt:{result:'disabled'}},
             ai: {
@@ -1261,6 +1263,9 @@ describe('админка', () => {
     const rows = Array.from(win.document.querySelectorAll('#admin-list .stats-table tbody tr'));
     expect(text('admin-list')).toContain('Показы 127 · клики 6');
     expect(text('admin-list')).toContain('Показы · 41');
+    expect(text('admin-list')).toContain('/blog/cena · URL неизвестен Google');
+    expect(rows.shift()?.textContent).toContain('Цена передачи');
+    expect(rows.shift()?.textContent).toContain('/r/old-path');
     expect(rows.shift()?.textContent).toContain('попутка брест');
     expect(rows.length).toBe(2);
     expect(rows[0]?.textContent).toContain('передать посылку варшава минск');

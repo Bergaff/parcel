@@ -562,3 +562,19 @@ describe.skipIf(!Sqlite)('стоимость очереди IndexNow на SQLite
     expect(written()).toBe(2);
   });
 });
+
+describe.skipIf(!Sqlite)('SEO: реальные счётчики на SQLite',()=>{
+  it('просмотры статьи используют существующую запись, 404 группируются без параметров',async()=>{
+    const {env,calls,written}=await boot();
+    const {recordMissing,postStats,missingStats}=await import('../src/seo-traffic');
+    const v={ip:'1.2.3.4',ua:HUMAN,path:'/blog/cena',country:'BY',asOrg:null,referer:null};
+    await confirmJsVisit(env,v);
+    calls.length=0;
+    await trackPageView(env,v);
+    await trackPageView(env,v);
+    expect(written()).toBe(2);
+    expect((await postStats(env)).find(p=>p.path===v.path)).toMatchObject({views:2,visitors:1});
+    for(const ua of [BOT,HUMAN]) await recordMissing(env,new Request('https://pop-utka.app/r/old?secret=1',{headers:{'user-agent':ua,referer:'https://pop-utka.app/'}}));
+    expect(await missingStats(env)).toEqual([{path:'/r/old',hits:2,bots:1,internal:2}]);
+  });
+});

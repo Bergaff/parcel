@@ -3573,6 +3573,7 @@ async function renderAdminSeo() {
     listEl.append(el('p',{class:'empty-note',text:'Временно недоступны разделы: '+data.warnings.join(', ')+'.'}));
   }
   const snapshots = data.growth || [];
+  if(data.traffic || data.checks || data.missing) listEl.append(seoDiagnostics(data));
   if (data.yandexConfigured !== undefined) listEl.append(yandexCard(data,snapshots[0]?.yandex));
   const card = el('section', { class:'admin-card' }, [
     el('h3', { text:'Поиск и изменения сайта' }),
@@ -3673,6 +3674,50 @@ async function renderAdminSeo() {
 }
 
 /** Кнопка «проверить»: ждём ответ (SerpApi может думать около минуты). */
+function seoDiagnostics(data) {
+  const box=el('section',{class:'admin-card'},[el('h3',{text:'Статьи, индексация и ошибки 404'})]);
+  function table(labels,rows) {
+    return el('div',{style:'overflow:auto'},[el('table',{class:'stats-table'},[
+      el('thead',{},[el('tr',{},labels.map(text=>el('th',{text})))]),
+      el('tbody',{},rows.map(row=>el('tr',{},row.map(v=>el('td',{},[String(v)]))))),
+    ])]);
+  }
+  if(data.traffic) box.append(el('h4',{text:'Статьи · 28 дней'}),
+    el('p',{class:'empty-note',text:'Засчитываем просмотры с подтверждением браузера с момента обновления. Посетители суммируются по дням, сутки по UTC.'}),
+    table(['Материал','Просмотры','Посетители'],data.traffic.map(r=>[r.title,r.views,r.visitors])));
+  const entries=Object.entries(data.checks||{}).sort((a,b)=>b[1].day.localeCompare(a[1].day));
+  const select=el('select',{'aria-label':'Фильтр по индексу'},['Все адреса','Статьи','Без подтверждения','Ошибки API'].map(text=>el('option',{text})));
+  const search=el('input',{type:'search',placeholder:'Часть адреса','aria-label':'Поиск адреса'});
+  const output=el('div');
+  function draw() {
+    const rows=entries.filter(([path,r])=>path.includes(search.value.trim().toLowerCase()) &&
+      [true,path.startsWith('/blog/'),r.verdict!=='PASS',!!r.error][select.selectedIndex]);
+    output.replaceChildren(el('p',{text:'Адресов в выборке · '+rows.length}));
+    let cursor=0;
+    const more=el('button',{class:'btn btn-line',text:'Ещё адреса',onclick:next});
+    function next(){
+      more.remove();
+      for (const [path,r] of rows.slice(cursor,cursor+25)) output.append(el('details',{class:'qa'},[
+        el('summary',{text:path+' · '+r.state}),
+        el('p',{text:'Проверка '+r.day+' · последний обход Google '+(r.crawl?new Date(r.crawl).toLocaleString('ru-RU'):'—')}),
+        r.details?el('p',{text:r.details}):null,
+        r.error?el('p',{text:'Сбой '+(r.attempt||r.day)+' · '+r.error}):null,
+        el('p',{},[el('a',{href:'https://pop-utka.app'+path,text:'Открыть страницу',target:'_blank',rel:'noopener'})]),
+      ]));
+      cursor+=25;
+      if(cursor<rows.length) output.append(more);
+    }
+    next();
+  }
+  select.onchange=draw;
+  search.oninput=draw;
+  box.append(el('h4',{text:'Индекс Google'}),el('p',{class:'empty-note',text:'До 24 адресов за ночь. Повтор статей через 3 дня, после индексации через 7. Прочерк означает, что дата обхода неизвестна.'}),select,search,output);
+  draw();
+  if(data.missing) box.append(el('h4',{text:'404 · 7 дней'}),el('p',{class:'empty-note',text:'До 30 групп по числу запросов к Worker. Роботы определены по User-Agent, внутренние переходы — по Referer. API и админка исключены.'}),
+    data.missing.length?table(['Адрес','Всего','Роботы','С сайта'],data.missing.map(r=>[r.path,r.hits,r.bots,r.internal])):el('p',{text:'Пока нет записей.'}));
+  return box;
+}
+
 function yandexCard(data,saved) {
   const box=el('section',{class:'admin-card'},[el('h3',{text:'Яндекс Вебмастер'})]);
   if (!data.yandexConfigured) {

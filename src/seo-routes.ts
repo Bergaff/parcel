@@ -1199,7 +1199,9 @@ ${noteBlock}
 
     ${relatedHtml}
 
-    ${posts.filter(p=>p.route===r.slug).map(p=>`<p><a href="${p.path}">${escapeHtml(p.title)}</a></p>`).join('')}
+    ${posts.filter(p=>p.route===r.slug ||
+      (p.slug==='posylka' && main.some(l=>l.type==='request')) ||
+      (p.slug==='voditelyu' && main.some(l=>l.type==='offer'))).map(p=>`<p><a href="${p.path}">${escapeHtml(p.title)}</a></p>`).join('')}
     <p class="colophon">Не нашли рейс на нужную дату? Разместите просьбу — это бесплатно и занимает минуту: <a href="/new">форма на сайте</a> или бот в Telegram.</p>`;
 
   return seoPageShell({

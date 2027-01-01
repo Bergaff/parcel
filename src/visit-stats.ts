@@ -1,3 +1,4 @@
+import {posts} from './blog-catalog';
 /**
  * Статистика аудитории для медиакита (pop-utka.app/mediakit).
  *
@@ -653,7 +654,7 @@ export async function trackPageView(env: Env, v: PageViewInput): Promise<void> {
     `INSERT INTO stat_views (ts, day, vid, kind, bot, country, device, os, dc, ref_group, ref_host)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).bind(
-    now.toISOString(), day, vid, pageKind(v.path), 0,
+    now.toISOString(), day, vid, posts.some(p=>p.path===v.path)?v.path:pageKind(v.path), 0,
     v.country, ua.device, ua.os,
     isDatacenterOrg(v.asOrg) ? 1 : 0,
     ref.group ?? null, ref.host ?? null

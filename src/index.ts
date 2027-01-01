@@ -1,3 +1,5 @@
+import {missingStats,postStats,pruneMissing,recordMissing} from './seo-traffic';
+import {indexKey,type Coverage} from './inspection';
 import { CALLBACK, GSC_COOKIE, startGoogle, finishGoogle, googleStatus, selectGoogle, disconnectGoogle } from './google-console';
 import { Hono } from 'hono';
 import type { Env, ListingInput, ListingType } from './types';
@@ -86,6 +88,8 @@ app.use('/api/*', async (c, next) => {
 app.use('*', async (c, next) => {
   await next();
   try {
+    if (c.req.method==='GET' && c.res.status===404)
+      c.executionCtx.waitUntil(recordMissing(c.env,c.req.raw).catch(()=>undefined));
     if (c.req.method !== 'GET' || c.res.status >= 400 || c.res.status < 200) return;
     const url = new URL(c.req.url);
     const path = url.pathname;
@@ -1167,7 +1171,10 @@ app.get('/api/admin/seo', async (c) => {
       return fallback;
     }
   }
-  const [aiRuns, queries, history, google, growth] = await Promise.all([
+  const [traffic,missing,checks,aiRuns, queries, history, google, growth] = await Promise.all([
+    section('Просмотры статей',()=>postStats(c.env),null),
+    section('Ошибки 404',()=>missingStats(c.env),null),
+    section('Проверки индекса',()=>c.env.KV.get<Coverage>(indexKey,'json'),null),
     section('Common Crawl и Wayback', () => listAiRuns(c.env), []),
     section('Поисковые запросы', () => listSerpQueries(c.env), []),
     section('История позиций', () => listSerpHistory(c.env), []),
@@ -1193,7 +1200,7 @@ app.get('/api/admin/seo', async (c) => {
     return { ...q, last: list[0] ?? null, prev: list[1] ?? null };
   });
   return c.json({
-    google, growth, warnings,
+    google, growth, warnings, traffic, missing, checks,
     yandexConfigured:!!c.env.YANDEX_WEBMASTER_TOKEN?.trim(),
     yandexCheck:await section('Яндекс Вебмастер',async()=>JSON.parse(await getSetting(c.env,'ya:check') || 'null'),null),
     domain: siteDomain(c.env.SITE_URL),
@@ -1939,10 +1946,11 @@ app.onError((err, c) => {
 const worker = {
   fetch: app.fetch,
   scheduled: async (_event: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> => {
+    await pruneMissing(env).catch(()=>undefined);
     await cleanRides(env).catch(e => console.error('cleanRides failed', e));
     await saveRouteDays(env).catch(() => console.error('SEO: не удалось сохранить итоги маршрутов'));
     try {
-      const snapshots = await collectGrowth(env);
+      const snapshots = await collectGrowth(env,true);
       const [today,previous] = snapshots;
       // Ночной cron запускается в 21:00 UTC, уже следующий день в Минске.
       if (today && new Date(today.day).getUTCDay() === 1) {

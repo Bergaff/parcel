@@ -1,3 +1,4 @@
+import {diagnose,schedule,indexKey,type Coverage,type Entry} from './inspection';
 import { posts,blogPaths } from './blog-catalog';
 import { googleCredentials } from './google-console';
 import { setSetting } from './store';
@@ -12,9 +13,7 @@ type Window = { startDate: string; endDate: string };
 type Search = { articles?: {title:string;path:string;index?:string;windows:string[]}[]; checkedAt?:string; termsError?:string; daily?: Row[]; terms?: Row[]; suggestions?: Row[]; suggestionsNote?: string | null; current: Metric; previous: Metric; queries: string[]; pages: string[]; inspection?: string; inspected?: Inspected; routes?: Record<string,Metric> };
 /** Один адрес, проверенный URL Inspection: вердикт (PASS/FAIL/NEUTRAL) и
  *  человеческая формулировка состояния из Search Console. */
-type Inspected = { url: string; verdict: string; state: string };
-/** Накопленная проверка индекса: адрес → последний вердикт. */
-type Coverage = Record<string, { state: string; verdict: string; day: string }>;
+type Inspected = {url:string} & Omit<Entry,'day'>;
 type Point = { date: string; value: number };
 type Indicators = { TOTAL_SHOWS?: Point[]; TOTAL_CLICKS?: Point[]; AVG_SHOW_POSITION?: Point[] };
 type Snapshot = {
@@ -23,11 +22,7 @@ type Snapshot = {
   coverage?: { checked: number; indexed: number; problems: Array<[string, string]> };
 };
 const key = 'growth:history:v1';
-/** Накопленные вердикты индекса: по одной проверке в сутки, поэтому покрытие
- *  собирается днями и живёт отдельно от снимков. */
-const indexKey = 'growth:index:v1';
-/** Сколько последних проверок индекса храним. */
-const COVERAGE_LIMIT = 300;
+const COVERAGE_LIMIT=1600;
 /** Показов в окне должно быть не меньше этого числа, чтобы падение на 50%+
  *  считалось событием, а не шумом. Ровно то, что обещает
  *  docs/search-automation.md; раньше в коде стояло 100, и на нашем объёме
@@ -94,7 +89,7 @@ function googleFailure(error:unknown) {
   }
   return failure(error);
 }
-async function google(env: Env, windows: ReturnType<typeof periods>, inspect: string): Promise<Search|string> {
+async function google(env: Env, windows: ReturnType<typeof periods>, targets:string[], results:Inspected[]): Promise<Search|string> {
   const origin = siteOrigin(env);
   const {GSC_CLIENT_ID:client_id,GSC_CLIENT_SECRET:client_secret} = env;
   if (!client_id || !client_secret) return 'нужен доступ Search Console';
@@ -138,13 +133,23 @@ async function google(env: Env, windows: ReturnType<typeof periods>, inspect: st
   }
   // Вердикт (PASS/FAIL/NEUTRAL) не зависит от языка ответа, поэтому покрытие
   // считаем по нему, а человеку показываем русскую формулировку состояния.
-  const inspected: Inspected = await request<{inspectionResult:{indexStatusResult?:{verdict?:string;coverageState?:string}}}>(
-    'https://searchconsole.googleapis.com/v1/urlInspection/index:inspect',{method:'POST',headers,
-      body:JSON.stringify({siteUrl,inspectionUrl:new URL(inspect,origin).href,languageCode:'ru-RU'})})
-    .then(d => ({url:inspect,verdict:d.inspectionResult.indexStatusResult?.verdict ?? '',
-      state:d.inspectionResult.indexStatusResult?.coverageState || 'нет сведений'}))
-    .catch(() => ({url:inspect,verdict:'',state:'ошибка проверки URL'}));
-  const inspection = inspected.state;
+  // Четыре одновременных запроса оставляют запас соединений для остальных служб.
+  for(let i=0;i<targets.length;i+=4) {
+    const group=await Promise.all(targets.slice(i,i+4).map(async url=>{
+      const inspectionUrl=new URL(url,origin).href;
+      try {
+        const data=await request<{inspectionResult:{indexStatusResult?:Parameters<typeof diagnose>[1]}}>(
+          'https://searchconsole.googleapis.com/v1/urlInspection/index:inspect',{method:'POST',headers,
+            body:JSON.stringify({siteUrl,inspectionUrl,languageCode:'ru-RU'})});
+        const status=data.inspectionResult.indexStatusResult;
+        if(!status) throw Error();
+        return {url,...diagnose(inspectionUrl,status)};
+      } catch(e) {return {url,verdict:'',state:'ошибка проверки URL',error:googleFailure(e)};}
+    }));
+    results.push(...group);
+    if(group.every(row=>'error' in row)) break;
+  }
+  const inspected=results[0];
   if (env.DB) await setSetting(env,'gsc:last',JSON.stringify({at:new Date().toISOString(),property:siteUrl}));
   const suggestionsNote = !pairs || suggestions.length ? null : routePairs.length
     ? emptyNote(routePairs, pairFloor, pairShows)
@@ -163,7 +168,7 @@ async function google(env: Env, windows: ReturnType<typeof periods>, inspect: st
   });
   return {articles,daily,terms:terms?.sort(byShows).slice(0,30),suggestions,suggestionsNote,
     current:a[0] ?? zero,previous:b[0] ?? zero,queries:opportunities(q),pages,routes,
-    inspection:inspect+' — '+inspection, inspected};
+    inspection:inspected ? inspected.url+' — '+inspected.state+(results.length>1?' · проверок за запуск '+results.length:'') : undefined, inspected};
 }
 
 export function yaTotal(data: Indicators, window:Window):Metric {
@@ -224,7 +229,7 @@ export async function checkYandex(env:Env,windows=periods(mskTodayIso())) {
 function failure(e:unknown) {
   return e instanceof Error && /^HTTP \d{3}$/.test(e.message) ? 'ошибка '+e.message : 'ошибка загрузки';
 }
-export async function collectGrowth(env: Env) {
+export async function collectGrowth(env: Env, nightly=false) {
   const day = mskTodayIso();
   const windows = periods(day);
   const [audit,history] = await Promise.all([growthRoutes(env),growthHistory(env)]);
@@ -253,8 +258,11 @@ export async function collectGrowth(env: Env) {
   const pending=previousUrl?.startsWith('/r/') && posts.some(p=>Date.parse(day)-Date.parse(p.date)<14*86400000 && p.date<=day)
     ? blogPaths.find(path=>!seen.has(path)) : undefined;
   const nextUrl = pending ?? urls[(at+1)%urls.length] ?? '/';
+  const store=await env.KV.get<Coverage>(indexKey,'json') ?? {};
+  const results:Inspected[]=[];
+  const targets=nightly?schedule(urls,store,day):[nextUrl];
   const [g,y] = await Promise.all([
-    google(env,windows,nextUrl).catch(googleFailure),
+    google(env,windows,targets,results).catch(googleFailure),
     checkYandex(env,windows).then(check=>check.result),
   ]);
   const origin = siteOrigin(env);
@@ -265,20 +273,20 @@ export async function collectGrowth(env: Env) {
     const tracked = new Set([...audit.ranked.slice(0,100).map(r=>r.slug),...top,...history.slice(0,32).flatMap(s=>s.top)]);
     g.routes = Object.fromEntries(Object.entries(g.routes).filter(([slug])=>tracked.has(slug)));
   }
-  // Покрытие индекса копится сутками: одна проверка в день, но вердикты не
-  // теряются, поэтому в отчёте видно не последний адрес, а картину.
   let coverage: Snapshot['coverage'];
-  if (typeof g === 'object' && g.inspected) {
-    const store = await env.KV.get<Coverage>(indexKey,'json').catch(()=>null) ?? {};
-    store[g.inspected.url] = {state:g.inspected.state,verdict:g.inspected.verdict,day};
+  if (typeof g === 'object') {
+    for(const {url,...entry} of results){
+      const old=store[url];
+      store[url]=entry.error && old ? {...old,attempt:day,error:entry.error} : {...entry,day};
+    }
     const trimmed = Object.fromEntries(Object.entries(store)
       .sort((a,b)=>b[1].day.localeCompare(a[1].day)).slice(0,COVERAGE_LIMIT));
     await env.KV.put(indexKey,JSON.stringify(trimmed));
     for (const article of g.articles ?? []) {
       const entry=trimmed[article.path];
-      if(entry) article.index=entry.day+' · '+entry.state;
+      if(entry) article.index=entry.day+' · '+entry.state+(entry.crawl?' · обход '+entry.crawl.slice(0,10):'')+(entry.error?' · '+entry.error:'');
     }
-    const values = Object.values(trimmed);
+    const values = Object.values(trimmed).filter(v=>v.verdict);
     coverage = {
       checked: values.length,
       indexed: values.filter(v=>v.verdict==='PASS').length,

@@ -274,3 +274,17 @@ it('для статей различает окна и отсутствие ст
   expect(windows[1]).toContain('показы 15');
   expect(g.articles![0]!.windows[0]).toContain('нет строк');
 });
+
+it('ночной обход сохраняет результаты всех 24 проверок',async()=>{
+  const {env,values}=setup();
+  const original=audit.ranked;
+  const inspected:string[]=[];
+  env.YANDEX_WEBMASTER_TOKEN=undefined;
+  try {
+    audit.ranked=Array.from({length:50},(_,i)=>({slug:'route-'+i}));
+    stubGoogle([],inspected);
+    await collectGrowth(env,true);
+    expect(new Set(inspected).size).toBe(24);
+    expect(Object.keys(JSON.parse(values.get('growth:index:v1')!))).toHaveLength(24);
+  } finally {audit.ranked=original;}
+});
